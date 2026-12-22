@@ -210,7 +210,8 @@ impl App {
                 let resp = ui.interact(rect, id, Sense::click_and_drag());
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, e.display()));
                 let on = Some(e.id) == cur;
-                let hot = resp.hovered() || resp.dragged();
+                // The button to remove it lies on top, and must not make the line look left.
+                let hot = resp.contains_pointer() || resp.dragged();
                 let paint = ui.painter();
                 if on || hot || resp.has_focus() {
                     paint.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 8.0, if on { p.accent.gamma_multiply(0.16) } else { p.hover });
@@ -303,14 +304,12 @@ impl App {
                 self.player.drop_next();
             }
             Some((id, 2)) => {
-                let from = self.list.index_of(id).unwrap_or(0);
-                let to = drop_at.unwrap_or(0);
-                self.list.move_to(id, if from < to { to - 1 } else { to });
+                self.list.move_to(id, drop_at.unwrap_or(0));
                 self.player.drop_next();
             }
             Some((id, _)) => {
-                if let (Some(from), Some(c)) = (self.list.index_of(id), self.list.current_index()) {
-                    self.list.move_to(id, if from < c { c } else { c + 1 });
+                if let Some(c) = self.list.current_index() {
+                    self.list.move_to(id, c + 1);
                     self.player.drop_next();
                 }
             }

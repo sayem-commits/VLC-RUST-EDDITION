@@ -199,6 +199,15 @@ impl App {
             section(ui, "Continue", |_| {});
             self.cards(ui, &going, &mut open, &mut forget);
         }
+        if items.len() == going.len() {
+            if let Some(i) = open {
+                self.open(&[i.url]);
+            }
+            if let Some(u) = forget {
+                self.history.forget(&u);
+            }
+            return;
+        }
         let mut filter = std::mem::take(&mut self.home.filter);
         let many = items.len() > 12;
         let mut clear = false;

@@ -173,3 +173,24 @@ fn problems_are_reported() {
         assert!(r.run(3.0, |r| r.events.iter().any(|e| matches!(e, Event::Failed(_)))), "{:?}", r.events);
     }
 }
+
+/// Once a stopped session could still take the sound device from the one that replaced it, which
+/// then stood still or was skipped.
+#[test]
+fn a_discarded_successor_leaves_the_device_alone() {
+    let a = make("succ-a.wav", &Spec { video: None, secs: 3.0, ..Default::default() });
+    let b = make("succ-b.wav", &Spec { video: None, secs: 3.0, first_sample: 1_000_000, ..Default::default() });
+    let mut r = Rig::new("succ");
+    for i in 0..12 {
+        r.open(&a);
+        assert!(r.run(3.0, |r| r.p.is_ready()));
+        r.p.preload(1, source(&b));
+        // Discard it in different stages of getting ready.
+        r.run(i as f64 * 0.004, |_| false);
+        r.open(&b);
+        assert!(r.run(3.0, |r| r.p.position() > 0.15), "round {i} stands still at {}", r.p.position());
+        assert!(r.p.position() < 0.5);
+        assert_eq!(r.p.info().unwrap().url, b.to_string_lossy());
+        assert!(!r.ended() && !r.events.iter().any(|e| matches!(e, Event::Advanced(_))), "round {i} was skipped");
+    }
+}

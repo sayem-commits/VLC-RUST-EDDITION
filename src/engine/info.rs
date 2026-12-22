@@ -254,12 +254,20 @@ pub fn is_network(url: &str) -> bool {
 /// A readable name for a path or address.
 pub fn name_from_url(url: &str) -> String {
     let net = is_network(url);
-    let s = url.strip_prefix("file://").unwrap_or(url);
+    let local = url.strip_prefix("file://");
+    let s = local.unwrap_or(url);
     let s = if net { s.split(['?', '#']).next().unwrap_or(s) } else { s };
     let s = s.trim_end_matches(['/', '\\']);
     let base = s.rsplit(if net { &['/'][..] } else { &['/', '\\'][..] }).next().unwrap_or(s);
-    let base = if net { percent_decode(base) } else { base.to_string() };
-    if base.is_empty() || base.contains("://") { url.to_string() } else { base }
+    let base = if net || local.is_some() { percent_decode(base) } else { base.to_string() };
+    if base.is_empty() || base.contains("://") {
+        return url.to_string();
+    }
+    // The kind of file is of little interest to people.
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && crate::playlist::is_media(std::path::Path::new(&format!("x.{ext}"))) => stem.to_string(),
+        _ => base,
+    }
 }
 
 pub fn percent_decode(s: &str) -> String {

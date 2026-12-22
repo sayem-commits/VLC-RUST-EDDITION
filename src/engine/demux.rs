@@ -24,6 +24,7 @@ struct Demux {
     shift: HashMap<usize, f64>,
     last: HashMap<usize, f64>,
     rec: Option<Recorder>,
+    past: Past,
     rate_at: Instant,
     rate_bytes: u64,
     no_hw: bool,
@@ -178,6 +179,7 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         shift: HashMap::new(),
         last: HashMap::new(),
         rec: None,
+        past: Past::default(),
         rate_at: Instant::now(),
         rate_bytes: 0,
         no_hw: false,
@@ -461,6 +463,7 @@ impl Demux {
         self.last.clear();
         self.shift.clear();
         self.aux.clear();
+        self.past = Past::default();
         let f = Flush { serial, epoch, target: t, precise };
         for q in [&self.s.vq, &self.s.aq] {
             q.clear();
@@ -532,9 +535,6 @@ impl Demux {
         }
         self.count(p.size());
         let tb = self.input.stream(i).time_base;
-        if let Some(r) = &mut self.rec {
-            r.write(&p, tb, &self.s);
-        }
         let sel = self.s.selection();
         let Some(kind) = self.info.stream(i).and_then(|x| x.kind) else { return };
 
@@ -565,6 +565,14 @@ impl Demux {
         }
         let ts = ts.unwrap_or_else(|| self.last.get(&i).copied().unwrap_or(0.0));
         self.last.insert(i, ts);
+        let now = self.s.clock.now();
+        if kind != Kind::Video || sel.video == Some(i) {
+            self.past.push(&p, ts, sel.video.map(|_| kind == Kind::Video && p.is_key()), now);
+            if let Some(r) = &mut self.rec {
+                r.add(p.clone(), ts);
+                r.write_until(now, &self.s);
+            }
+        }
         match kind {
             Kind::Video if sel.video == Some(i) => self.s.vq.push(Item::Packet(p, ts)),
             Kind::Audio if sel.audio == Some(i) => self.s.aq.push(Item::Packet(p, ts)),
@@ -600,7 +608,13 @@ impl Demux {
         }
         let Some(p) = to else { return };
         match Recorder::new(&p, &self.input, &self.info, self.s.selection()) {
-            Ok(r) => {
+            Ok(mut r) => {
+                // Begin with what is on the screen, not with what is being read.
+                self.past.trim(self.s.clock.now(), self.s.selection().video.is_some());
+                for (p, t) in self.past.q.iter() {
+                    r.add(p.clone(), *t);
+                }
+                r.write_until(self.s.clock.now(), &self.s);
                 self.rec = Some(r);
                 *self.s.recording.lock() = Some(p);
             }
@@ -610,31 +624,79 @@ impl Demux {
     }
 }
 
+/// What has been read since the last key picture that has been shown, and everything after it.
+#[derive(Default)]
+struct Past {
+    q: VecDeque<(Packet, f64)>,
+    /// Time and place in the queue of the key pictures; places count from the very first packet.
+    keys: VecDeque<(f64, u64)>,
+    first: u64,
+    bytes: usize,
+}
+
+impl Past {
+    /// `key` tells whether this is a key picture; it is `None` where there are no pictures.
+    fn push(&mut self, p: &Packet, t: f64, key: Option<bool>, now: f64) {
+        if key == Some(true) {
+            self.keys.push_back((t, self.first + self.q.len() as u64));
+        }
+        self.bytes += p.size();
+        self.q.push_back((p.clone(), t));
+        self.trim(now, key.is_some());
+    }
+    /// Lets go of what lies before the key picture that belongs to `now`.
+    fn trim(&mut self, now: f64, pictures: bool) {
+        while self.keys.len() > 1 && (self.keys[1].0 <= now || self.bytes > MAX_BYTES) {
+            self.keys.pop_front();
+            while self.first < self.keys[0].1 {
+                self.drop_first();
+            }
+        }
+        while !pictures && self.q.front().is_some_and(|x| x.1 < now - 0.1) || self.bytes > MAX_BYTES * 2 {
+            self.drop_first();
+        }
+    }
+    fn drop_first(&mut self) {
+        if let Some((p, _)) = self.q.pop_front() {
+            self.bytes -= p.size();
+            self.first += 1;
+        }
+    }
+}
+
 /// Copies the packets being played to a file without re-encoding.
 struct Recorder {
     mux: Muxer,
     map: HashMap<usize, usize>,
     video: Option<usize>,
     path: PathBuf,
-    /// First timestamp in seconds, subtracted from all others.
+    /// Packets that have been read but not played yet.
+    wait: VecDeque<(Packet, f64)>,
+    /// First time written, subtracted from all others.
     zero: Option<f64>,
     last: HashMap<usize, i64>,
+    tb: HashMap<usize, sys::AVRational>,
     failed: bool,
 }
 
 impl Recorder {
     fn new(path: &Path, input: &Input, info: &MediaInfo, sel: Selection) -> Result<Recorder, String> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
         let mut mux = Muxer::create(&path.to_string_lossy(), None, Arc::default()).map_err(|e| e.to_string())?;
-        let mut map = HashMap::new();
+        let (mut map, mut tb) = (HashMap::new(), HashMap::new());
         for s in &info.streams {
-            let id = unsafe { (*input.stream(s.index).codecpar).codec_id };
+            let st = input.stream(s.index);
+            let id = unsafe { (*st.codecpar).codec_id };
             let wanted = match s.kind {
                 Some(Kind::Video) => sel.video == Some(s.index),
                 Some(_) => true,
                 None => false,
             };
             if wanted && mux.accepts(id) {
-                map.insert(s.index, mux.add_copy(input.stream(s.index)).map_err(|e| e.to_string())?);
+                map.insert(s.index, mux.add_copy(st).map_err(|e| e.to_string())?);
+                tb.insert(s.index, st.time_base);
             }
         }
         if map.is_empty() {
@@ -642,43 +704,57 @@ impl Recorder {
         }
         mux.set_metadata(&info.metadata);
         mux.start(&[]).map_err(|e| e.to_string())?;
-        Ok(Recorder { mux, video: sel.video.filter(|v| map.contains_key(v)), map, path: path.to_path_buf(), zero: None, last: HashMap::new(), failed: false })
+        Ok(Recorder { mux, video: sel.video.filter(|v| map.contains_key(v)), map, path: path.to_path_buf(), wait: VecDeque::new(), zero: None, last: HashMap::new(), tb, failed: false })
     }
 
-    fn write(&mut self, p: &Packet, tb: sys::AVRational, s: &Session) {
-        let Some(out) = self.map.get(&p.stream()).copied() else { return };
-        if self.zero.is_none() {
-            if self.video.is_some() && (self.video != Some(p.stream()) || !p.is_key()) {
-                return;
+    fn add(&mut self, p: Packet, t: f64) {
+        self.wait.push_back((p, t));
+    }
+
+    /// Writes what has been played up to `now`.
+    fn write_until(&mut self, now: f64, s: &Session) {
+        while self.wait.front().is_some_and(|w| w.1 <= now) {
+            let (p, t) = self.wait.pop_front().unwrap();
+            if let Err(e) = self.write(p, t)
+                && !std::mem::replace(&mut self.failed, true)
+            {
+                s.notice(format!("Recording problem: {e}"));
             }
-            let t = if p.raw().dts != sys::AV_NOPTS_VALUE { p.raw().dts } else { p.raw().pts };
-            self.zero = ff::ts_secs(t, tb);
         }
-        let Some(z) = self.zero else { return };
-        let mut q = p.clone();
-        let off = (z / ff::q2d(tb)).round() as i64;
-        let r = q.raw_mut();
-        if r.pts != sys::AV_NOPTS_VALUE {
-            r.pts -= off;
+    }
+
+    fn write(&mut self, mut p: Packet, t: f64) -> ff::Result<()> {
+        let i = p.stream();
+        let (Some(out), Some(tb)) = (self.map.get(&i).copied(), self.tb.get(&i).copied()) else { return Ok(()) };
+        if self.zero.is_none() {
+            if self.video.is_some() && (self.video != Some(i) || !p.is_key()) {
+                return Ok(());
+            }
+            self.zero = Some(ff::ts_secs(p.raw().pts, tb).unwrap_or(t).min(t));
         }
-        if r.dts != sys::AV_NOPTS_VALUE {
-            r.dts -= off;
+        let off = (self.zero.unwrap() / ff::q2d(tb)).round() as i64;
+        let r = p.raw_mut();
+        for t in [&mut r.pts, &mut r.dts] {
+            if *t != sys::AV_NOPTS_VALUE {
+                *t -= off;
+            }
         }
-        // Seeking while recording would send time backwards; leave those packets out.
-        let l = self.last.entry(p.stream()).or_insert(i64::MIN);
         let d = if r.dts != sys::AV_NOPTS_VALUE { r.dts } else { r.pts };
-        if d <= *l || r.pts < 0 {
-            return;
+        let l = self.last.entry(i).or_insert(i64::MIN);
+        // Seeking while recording would send time backwards; leave those packets out.
+        if d <= *l || r.pts != sys::AV_NOPTS_VALUE && r.pts < 0 {
+            return Ok(());
         }
         *l = d;
-        if let Err(e) = self.mux.write(q, out, tb)
-            && !std::mem::replace(&mut self.failed, true)
-        {
-            s.notice(format!("Recording problem: {e}"));
-        }
+        self.mux.write(p, out, tb)
     }
 
-    fn finish(self, s: &Session) {
+    fn finish(mut self, s: &Session) {
+        let now = s.clock.now();
+        while self.wait.front().is_some_and(|w| w.1 <= now) {
+            let (p, t) = self.wait.pop_front().unwrap();
+            let _ = self.write(p, t);
+        }
         *s.recording.lock() = None;
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match self.mux.finish() {

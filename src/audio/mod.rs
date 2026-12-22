@@ -147,9 +147,17 @@ impl Sink {
     }
     /// Takes over writing. Whoever wrote before is refused from now on.
     pub fn claim(self: &Arc<Self>) -> Writer {
+        self.claim_if(|| true).unwrap()
+    }
+    /// Takes over writing if `ok` still holds once nobody else can. Without this, a session that
+    /// was just stopped could take the device away from the one that replaced it.
+    pub fn claim_if(self: &Arc<Self>, ok: impl FnOnce() -> bool) -> Option<Writer> {
         let mut o = self.owner.lock();
+        if !ok() {
+            return None;
+        }
         *o += 1;
-        Writer { sink: self.clone(), token: *o }
+        Some(Writer { sink: self.clone(), token: *o })
     }
     pub fn buffered(&self) -> f64 {
         let r = self.read.load(Acquire).max(self.flush_to.load(Acquire));
@@ -204,13 +212,14 @@ impl Sink {
             // Smooth out jitter in callback timing without adding lag.
             let mut s = self.smooth.lock();
             let p = match *s {
+                // Standing still: stay there, instead of creeping towards the exact value.
+                Some((_, p, _)) if step == 0.0 && (raw - p).abs() < 0.03 * self.rate as f64 => p,
                 Some((t, p, st)) if st == step.to_bits() && now.saturating_sub(t) < 500_000_000 => {
                     let dt = (now - t) as f64 / 1e9;
                     let pred = p + dt * step * self.rate as f64;
                     let err = raw - pred;
                     if err.abs() > 0.04 * self.rate as f64 { raw } else { pred + err * (dt * 4.0).min(1.0) }
                 }
-                Some((_, p, _)) if step == 0.0 && (raw - p).abs() < 0.03 * self.rate as f64 => p,
                 _ => raw,
             };
             *s = Some((now, p, step.to_bits()));

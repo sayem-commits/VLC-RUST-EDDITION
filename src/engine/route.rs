@@ -71,8 +71,12 @@ impl Route {
         self.st.lock().sink.clone()
     }
     /// A sink fit for this source. The device stays open between files whenever possible.
-    pub fn acquire(&self, rate: i32, channels: usize) -> Arc<Sink> {
+    /// `None` if `ok` no longer holds: a stopped session must not change the device.
+    pub fn acquire(&self, rate: i32, channels: usize, ok: impl FnOnce() -> bool) -> Option<Arc<Sink>> {
         let mut st = self.st.lock();
+        if !ok() {
+            return None;
+        }
         let s = &st.settings;
         let req = Request {
             device: s.audio_device.clone(),
@@ -85,14 +89,14 @@ impl Route {
         if let (Some(k), Some(old)) = (&st.sink, &st.req) {
             let same = old.device == req.device && old.channels == req.channels && old.match_source == req.match_source;
             if same && !k.is_dead() && (!req.match_source || old.source_rate == req.source_rate) {
-                return k.clone();
+                return Some(k.clone());
             }
         }
         let k = self.out.open(req.clone());
         st.sink = Some(k.clone());
         st.req = Some(req);
         Self::apply(&st);
-        k
+        Some(k)
     }
     /// Forgets a device that stopped working.
     pub fn invalidate(&self) {

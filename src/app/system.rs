@@ -187,8 +187,14 @@ mod power {
     }
 }
 
+/// Set by tests, which must not open other programs.
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Opens the folder of a file in the system's file manager.
 pub fn show_in_folder(p: &Path) {
+    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut c;
     if cfg!(windows) {
         c = Command::new("explorer");

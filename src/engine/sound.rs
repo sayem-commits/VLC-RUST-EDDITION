@@ -172,9 +172,10 @@ impl Sound {
                 std::thread::sleep(Duration::from_millis(3));
             }
         }
-        let sink = self.s.route.acquire(rate, channels);
+        let Some(sink) = self.s.route.acquire(rate, channels, || !self.s.stopped()) else { return };
         if self.w.as_ref().is_none_or(|w| !Arc::ptr_eq(&w.sink, &sink) || !w.is_owner()) {
-            self.w = Some(sink.claim());
+            let Some(w) = sink.claim_if(|| !self.s.stopped()) else { return };
+            self.w = Some(w);
         }
         let w = self.w.as_ref().unwrap();
         if after.is_none() {
@@ -227,7 +228,7 @@ impl Sound {
                 return;
             }
             self.begin(start, rate, ch);
-            if self.stale() {
+            if self.stale() || !self.started {
                 return;
             }
             from = t.max(start);

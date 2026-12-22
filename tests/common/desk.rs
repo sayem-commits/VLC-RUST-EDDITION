@@ -36,6 +36,7 @@ impl Desk {
         let painter = Painter::new(screen.gl.clone(), "", None, false).unwrap();
         let mut app = App::new(&ctx, screen.gl.clone(), set, history);
         app.offline = true;
+        vlcr::app::system::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut d = Desk { ctx, app, painter, screen, ppp, start: Instant::now(), events: vec![], modifiers: Modifiers::NONE, fullscreen: false, at: pos2(-1.0, -1.0), commands: vec![], copied: String::new(), cost: vec![], dropped: vec![] };
         d.frames(3);
         Some(d)
@@ -103,7 +104,11 @@ impl Desk {
     pub fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !f(&self.app) {
-            assert!(Instant::now() < end, "never happened: {what}");
+            if Instant::now() > end {
+                let a = &self.app;
+                let p = &a.player;
+                panic!("never happened: {what}; at {:.2} of {:?}, item {:?} of {}, paused {}, ended {}, ready {}, page {:?}, error {:?}", p.position(), p.duration(), a.list.current_index(), a.list.items.len(), p.paused(), a.ended, p.is_ready(), a.page, a.error);
+            }
             self.run(0.02);
         }
     }
@@ -161,6 +166,7 @@ impl Desk {
         self.events.push(Event::Text(s.into()));
         self.frames(2);
     }
+    #[allow(dead_code)]
     pub fn paste(&mut self, s: &str) {
         self.events.push(Event::Paste(s.into()));
         self.frames(2);

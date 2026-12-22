@@ -482,7 +482,6 @@ impl Input {
             }
             (*ctx).interrupt_callback =
                 sys::AVIOInterruptCB { callback: Some(interrupt_cb), opaque: Arc::as_ptr(&interrupt) as *mut c_void };
-            (*ctx).flags |= sys::AVFMT_FLAG_GENPTS;
             let fmt = match format {
                 Some(f) => {
                     let p = sys::av_find_input_format(c(f).as_ptr());
@@ -1482,24 +1481,55 @@ impl Drop for Encoder {
     }
 }
 
-/// Values an encoder accepts for pixel format, sample format or sample rate; empty means any.
-fn supported<T: Copy>(name: &str, what: sys::AVCodecConfig) -> Vec<T> {
-    unsafe {
-        let codec = sys::avcodec_find_encoder_by_name(c(name).as_ptr());
-        let mut p = ptr::null();
-        let mut n = 0;
-        if codec.is_null() || sys::avcodec_get_supported_config(ptr::null(), codec, what, 0, &mut p, &mut n) < 0 || p.is_null() {
-            return vec![];
+/// What an encoder accepts; empty means anything.
+#[cfg(ffmpeg_7_1)]
+mod accepted {
+    use super::*;
+    use sys::AVCodecConfig as C;
+    fn list<T: Copy>(name: &str, what: C) -> Vec<T> {
+        unsafe {
+            let codec = sys::avcodec_find_encoder_by_name(c(name).as_ptr());
+            let mut p = ptr::null();
+            let mut n = 0;
+            if codec.is_null() || sys::avcodec_get_supported_config(ptr::null(), codec, what, 0, &mut p, &mut n) < 0 || p.is_null() {
+                return vec![];
+            }
+            std::slice::from_raw_parts(p as *const T, n.max(0) as usize).to_vec()
         }
-        std::slice::from_raw_parts(p as *const T, n.max(0) as usize).to_vec()
+    }
+    pub fn encoder_pix_fmts(name: &str) -> Vec<AVPixelFormat> {
+        list(name, C::AV_CODEC_CONFIG_PIX_FORMAT)
+    }
+    pub fn encoder_sample_fmts(name: &str) -> Vec<AVSampleFormat> {
+        list(name, C::AV_CODEC_CONFIG_SAMPLE_FORMAT)
+    }
+    pub fn encoder_rates(name: &str) -> Vec<c_int> {
+        list(name, C::AV_CODEC_CONFIG_SAMPLE_RATE)
     }
 }
-pub fn encoder_pix_fmts(name: &str) -> Vec<AVPixelFormat> {
-    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT)
+#[cfg(not(ffmpeg_7_1))]
+mod accepted {
+    use super::*;
+    fn list<T: Copy + PartialEq>(name: &str, get: impl Fn(&sys::AVCodec) -> *const T, end: T) -> Vec<T> {
+        let mut out = vec![];
+        unsafe {
+            let Some(codec) = sys::avcodec_find_encoder_by_name(c(name).as_ptr()).as_ref() else { return out };
+            let mut p = get(codec);
+            while !p.is_null() && *p != end {
+                out.push(*p);
+                p = p.add(1);
+            }
+        }
+        out
+    }
+    pub fn encoder_pix_fmts(name: &str) -> Vec<AVPixelFormat> {
+        list(name, |c| c.pix_fmts, AVPixelFormat::AV_PIX_FMT_NONE)
+    }
+    pub fn encoder_sample_fmts(name: &str) -> Vec<AVSampleFormat> {
+        list(name, |c| c.sample_fmts, AVSampleFormat::AV_SAMPLE_FMT_NONE)
+    }
+    pub fn encoder_rates(name: &str) -> Vec<c_int> {
+        list(name, |c| c.supported_samplerates, 0)
+    }
 }
-pub fn encoder_sample_fmts(name: &str) -> Vec<AVSampleFormat> {
-    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_SAMPLE_FORMAT)
-}
-pub fn encoder_rates(name: &str) -> Vec<c_int> {
-    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_SAMPLE_RATE)
-}
+pub use accepted::*;

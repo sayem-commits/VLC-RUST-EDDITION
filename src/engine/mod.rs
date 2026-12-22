@@ -363,5 +363,6 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
+        self.route.shutdown();
     }
 }

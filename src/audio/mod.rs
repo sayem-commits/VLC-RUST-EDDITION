@@ -10,6 +10,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -655,7 +656,7 @@ pub struct Request {
 enum Cmd {
     Open(Request, Sender<Arc<Sink>>),
     Idle(bool),
-    Close,
+    Close(Option<Sender<()>>),
 }
 
 /// Owns the device from its own thread, so that slow drivers never stall the interface.
@@ -692,18 +693,26 @@ impl Output {
         let _ = self.tx.send(Cmd::Idle(on));
     }
     pub fn close(&self) {
-        let _ = self.tx.send(Cmd::Close);
+        let _ = self.tx.send(Cmd::Close(None));
+    }
+    /// Closes the device and waits for it, but never hangs on a broken driver.
+    pub fn close_now(&self) {
+        let (tx, rx) = channel();
+        if self.tx.send(Cmd::Close(Some(tx))).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(800));
+        }
     }
 }
 
 enum Running {
     Device(cpal::Stream),
-    Null(Arc<AtomicBool>),
+    Null(Arc<AtomicBool>, Option<JoinHandle<()>>),
 }
 impl Running {
     fn stop(self) {
-        if let Running::Null(q) = self {
+        if let Running::Null(q, t) = self {
             q.store(true, Relaxed);
+            let _ = t.map(|t| t.join());
         }
     }
 }
@@ -734,9 +743,12 @@ fn device_thread(rx: Receiver<Cmd>) {
                     }
                 }
             }
-            Cmd::Close => {
+            Cmd::Close(reply) => {
                 if let Some(r) = cur.take() {
                     r.stop();
+                }
+                if let Some(t) = reply {
+                    let _ = t.send(());
                 }
             }
         }
@@ -750,7 +762,7 @@ fn device_thread(rx: Receiver<Cmd>) {
 fn run_clocked(sink: Arc<Sink>, mut out: Option<WavFile>) -> Running {
     let quit = Arc::new(AtomicBool::new(false));
     let q = quit.clone();
-    let _ = std::thread::Builder::new().name("audio-null".into()).spawn(move || {
+    let t = std::thread::Builder::new().name("audio-null".into()).spawn(move || {
         let mut r = Renderer::new(sink.clone());
         let n = sink.rate as usize / 100;
         let mut buf = vec![0f32; n * sink.channels];
@@ -772,7 +784,7 @@ fn run_clocked(sink: Arc<Sink>, mut out: Option<WavFile>) -> Running {
             }
         }
     });
-    Running::Null(quit)
+    Running::Null(quit, t.ok())
 }
 
 fn open_null(rate: u32, ch: usize) -> (Arc<Sink>, Running) {

@@ -16,6 +16,7 @@ struct Picture {
     /// The first picture after a seek has been delivered.
     landed: bool,
     next_pts: f64,
+    last_pts: Option<f64>,
     /// Closest picture before the target, shown if the file ends there.
     before: Option<(Frame, f64, f64)>,
     filter: Option<VideoFilter>,
@@ -33,6 +34,7 @@ pub fn run(s: Arc<Session>) {
         flush: Flush { serial: 0, epoch: 0, target: 0.0, precise: true },
         landed: false,
         next_pts: 0.0,
+        last_pts: None,
         before: None,
         filter: None,
         filter_failed: String::new(),
@@ -63,6 +65,7 @@ pub fn run(s: Arc<Session>) {
                 me.filter = None;
                 me.set_skip(sys::AVDiscard::AVDISCARD_DEFAULT);
                 me.next_pts = f.target;
+                me.last_pts = None;
             }
             Some(Item::Packet(p, ts)) => {
                 if me.stale() || me.dec.is_none() {
@@ -202,12 +205,17 @@ impl Picture {
         let o = self.dec.as_ref().unwrap();
         let (tb, fps) = (o.time_base, o.fps);
         let r = f.raw();
-        let pts = ff::ts_secs(r.best_effort_timestamp, tb).unwrap_or(self.next_pts);
+        let mut pts = ff::ts_secs(r.best_effort_timestamp, tb).unwrap_or(self.next_pts);
         let one = if fps > 0.1 { 1.0 / fps } else { 0.04 };
         let mut dur = r.duration as f64 * ff::q2d(tb);
         if !(dur > 0.0 && dur < 60.0) {
             dur = one * (1.0 + r.repeat_pict as f64 / 2.0);
         }
+        if self.last_pts == Some(pts) {
+            // Two pictures with the same time would hide one of them.
+            pts += dur / 2.0;
+        }
+        self.last_pts = Some(pts);
         self.next_pts = pts + dur;
         if let Some(cc) = f.side_data(sys::AVFrameSideDataType::AV_FRAME_DATA_A53_CC) {
             self.s.subs.lock().captions(pts, cc);

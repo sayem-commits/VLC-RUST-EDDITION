@@ -27,12 +27,17 @@ pub struct Plan {
     pub depth: u8,
 }
 
+/// XYZ formats, as used by digital cinema. FFmpeg before 8.0 has no flag for them.
+fn is_xyz(d: &sys::AVPixFmtDescriptor) -> bool {
+    ff::cstr(d.name).starts_with("xyz")
+}
+
 /// `None` if the format must be converted first.
 pub fn plan(f: P) -> Option<Plan> {
     let d = ff::pix_desc(f)?;
     let bad = (sys::AV_PIX_FMT_FLAG_BE | sys::AV_PIX_FMT_FLAG_PAL | sys::AV_PIX_FMT_FLAG_BITSTREAM | sys::AV_PIX_FMT_FLAG_HWACCEL | sys::AV_PIX_FMT_FLAG_BAYER) as u64
-        | (sys::AV_PIX_FMT_FLAG_FLOAT | sys::AV_PIX_FMT_FLAG_XYZ) as u64;
-    if d.flags & bad != 0 || d.nb_components == 0 || d.log2_chroma_w > 2 || d.log2_chroma_h > 2 {
+        | sys::AV_PIX_FMT_FLAG_FLOAT as u64;
+    if d.flags & bad != 0 || is_xyz(d) || d.nb_components == 0 || d.log2_chroma_w > 2 || d.log2_chroma_h > 2 {
         return None;
     }
     let n = d.nb_components as usize;
@@ -85,7 +90,7 @@ pub fn substitute(f: P) -> P {
     if d.flags & (sys::AV_PIX_FMT_FLAG_ALPHA | sys::AV_PIX_FMT_FLAG_PAL) as u64 != 0 {
         return if deep { P::AV_PIX_FMT_RGBA64LE } else { P::AV_PIX_FMT_RGBA };
     }
-    if d.flags & (sys::AV_PIX_FMT_FLAG_RGB | sys::AV_PIX_FMT_FLAG_XYZ | sys::AV_PIX_FMT_FLAG_BAYER) as u64 != 0 {
+    if d.flags & (sys::AV_PIX_FMT_FLAG_RGB | sys::AV_PIX_FMT_FLAG_BAYER) as u64 != 0 || is_xyz(d) {
         return if deep { P::AV_PIX_FMT_RGB48LE } else { P::AV_PIX_FMT_RGB24 };
     }
     match (d.nb_components, d.log2_chroma_w, d.log2_chroma_h, deep) {

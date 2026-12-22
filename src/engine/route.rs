@@ -105,6 +105,11 @@ impl Route {
         self.st.lock().sink = None;
         self.out.close();
     }
+    /// Closes the device and waits until it is done.
+    pub fn shutdown(&self) {
+        self.st.lock().sink = None;
+        self.out.close_now();
+    }
 }
 
 /// Linear gain for a file's ReplayGain tags.

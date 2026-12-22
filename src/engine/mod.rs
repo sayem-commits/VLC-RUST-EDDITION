@@ -154,6 +154,10 @@ impl Player {
     pub fn paused(&self) -> bool {
         self.paused
     }
+    /// Waiting for data that arrives too slowly.
+    pub fn buffering(&self) -> bool {
+        self.cur.as_ref().is_some_and(|c| c.clock.buffering())
+    }
     pub fn speed(&self) -> f64 {
         self.speed
     }
@@ -267,14 +271,16 @@ impl Player {
     }
 
     /// The picture to show now, if it changed, and how long until the next one is due.
-    /// `lead` is how far ahead of now the display will actually refresh.
-    pub fn frame(&mut self, lead: f64) -> (Option<VideoFrame>, Option<f64>) {
+    /// `lead` is how far ahead of now the display will actually refresh, `slack` how much a
+    /// picture may miss its moment to keep an even pace.
+    pub fn frame(&mut self, lead: f64, slack: f64) -> (Option<VideoFrame>, Option<f64>) {
         let Some(c) = &self.cur else { return (None, None) };
         let serial = c.serial();
         let force = c.first_shown.load(Relaxed) != serial;
         let step = c.step.load(Relaxed) > 0;
         let now = c.clock.now() + if c.clock.running() { lead * self.speed } else { 0.0 };
-        let d = c.frames.take(serial, now, force || step);
+        let slack = if c.clock.running() { slack * self.speed } else { 0.0 };
+        let d = c.frames.take(serial, now, slack, force || step);
         if let Some(f) = &d.frame {
             c.first_shown.store(serial, Relaxed);
             c.stats.shown.fetch_add(1, Relaxed);

@@ -48,7 +48,7 @@ fn main() {
                     _ => {}
                 }
             }
-            if let (Some(v), _) = p.frame(0.0) {
+            if let (Some(v), _) = p.frame(0.0, 0.0) {
                 let c = &p.session().unwrap().clock;
                 if c.running() {
                     off.push(c.now() - v.pts);

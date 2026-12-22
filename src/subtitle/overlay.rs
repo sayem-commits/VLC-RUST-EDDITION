@@ -119,8 +119,8 @@ fn run(sh: Arc<Shared>, wake: impl Fn()) {
         if req.session.id != session {
             session = req.session.id;
             r.fonts().forget_added();
-            for f in req.session.fonts.lock().iter() {
-                r.fonts().add(f.clone());
+            for f in req.session.info().iter().flat_map(|i| &i.fonts) {
+                r.fonts().add(f.to_vec());
             }
         }
         let (src, ahead) = {

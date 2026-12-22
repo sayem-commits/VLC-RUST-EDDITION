@@ -212,6 +212,12 @@ impl Packet {
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), (*p.0).data, data.len()) };
         Ok(p)
     }
+    /// Shares the data of a packet FFmpeg owns, such as a cover.
+    pub fn copy_of(p: &sys::AVPacket) -> Result<Self> {
+        let n = Packet::new();
+        check(unsafe { sys::av_packet_ref(n.as_ptr(), p) })?;
+        Ok(n)
+    }
     pub fn data(&self) -> &[u8] {
         let r = self.raw();
         if r.data.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(r.data, r.size as usize) } }
@@ -593,6 +599,22 @@ impl Input {
     }
     pub fn metadata(&self) -> Vec<(String, String)> {
         dict_items(self.raw().metadata)
+    }
+    /// Tags that changed since the last call, as they do in live streams.
+    pub fn new_metadata(&mut self) -> Option<Vec<(String, String)>> {
+        let c = self.raw_mut();
+        let mut m = None;
+        if std::mem::take(&mut c.event_flags) & sys::AVFMT_EVENT_FLAG_METADATA_UPDATED as c_int != 0 {
+            m = Some(dict_items(c.metadata));
+        }
+        for s in self.streams() {
+            let s = unsafe { &mut **s };
+            if s.event_flags & sys::AVSTREAM_EVENT_FLAG_METADATA_UPDATED as c_int != 0 {
+                s.event_flags = 0;
+                m.get_or_insert_default().extend(dict_items(s.metadata));
+            }
+        }
+        m
     }
     pub fn bytes_read(&self) -> u64 {
         unsafe { self.raw().pb.as_ref().map_or(0, |p| p.bytes_read.max(0) as u64) }
@@ -1243,6 +1265,51 @@ impl Drop for VideoFilter {
     }
 }
 
+pub fn is_hw_format(f: AVPixelFormat) -> bool {
+    pix_desc(f).is_some_and(|d| d.flags & sys::AV_PIX_FMT_FLAG_HWACCEL as u64 != 0)
+}
+
+/// Cameras and sound inputs: address, name, and whether it has a picture.
+pub fn capture_devices() -> Vec<(String, String, bool)> {
+    init();
+    let mut out = vec![];
+    for (fmt, only_video) in [("v4l2", true), ("dshow", false), ("pulse", false), ("alsa", false), ("avfoundation", false)] {
+        let f = unsafe { sys::av_find_input_format(c(fmt).as_ptr()) };
+        if f.is_null() {
+            continue;
+        }
+        if fmt == "avfoundation" {
+            // It cannot be asked for a list, but knows its default devices.
+            out.push(("capture://avfoundation/default:default".into(), "Camera and microphone".into(), true));
+            out.push(("capture://avfoundation/none:default".into(), "Microphone".into(), false));
+            continue;
+        }
+        unsafe {
+            let mut l = ptr::null_mut();
+            if sys::avdevice_list_input_sources(f, ptr::null(), ptr::null_mut(), &mut l) >= 0 && !l.is_null() {
+                for i in 0..(*l).nb_devices.max(0) as usize {
+                    let d = &**(*l).devices.add(i);
+                    let (id, name) = (cstr(d.device_name), cstr(d.device_description));
+                    let kinds: Vec<AVMediaType> = (0..d.nb_media_types.max(0) as usize).map(|k| *d.media_types.add(k)).collect();
+                    let video = only_video || kinds.contains(&AVMediaType::AVMEDIA_TYPE_VIDEO);
+                    let dev = match (fmt, video) {
+                        ("dshow", true) => format!("video={id}"),
+                        ("dshow", false) => format!("audio={id}"),
+                        _ => id.clone(),
+                    };
+                    out.push((format!("capture://{fmt}/{dev}"), if name.is_empty() { id } else { name }, video));
+                }
+            }
+            sys::avdevice_free_list_devices(&mut l);
+        }
+        // PulseAudio and ALSA list the same microphones.
+        if fmt == "pulse" && out.iter().any(|d| d.0.starts_with("capture://pulse")) {
+            break;
+        }
+    }
+    out
+}
+
 pub fn has_filter(name: &str) -> bool {
     unsafe { !sys::avfilter_get_by_name(c(name).as_ptr()).is_null() }
 }
@@ -1415,6 +1482,26 @@ impl Muxer {
                 sys::av_dict_set(&mut (*st).metadata, c(k).as_ptr(), c(v).as_ptr(), 0);
             }
             Ok((*st).index as usize)
+        }
+    }
+    /// Start, end and title of each chapter.
+    pub fn set_chapters(&mut self, list: &[(f64, f64, String)]) {
+        for (i, (a, b, title)) in list.iter().enumerate() {
+            unsafe {
+                let ch = sys::av_mallocz(size_of::<sys::AVChapter>()) as *mut sys::AVChapter;
+                if ch.is_null() {
+                    return;
+                }
+                (*ch).id = i as _;
+                (*ch).time_base = AVRational { num: 1, den: 1000 };
+                (*ch).start = (a * 1000.0).round() as i64;
+                (*ch).end = (b.max(*a) * 1000.0).round() as i64;
+                sys::av_dict_set(&mut (*ch).metadata, c"title".as_ptr(), c(title).as_ptr(), 0);
+                let x = &mut *self.ctx;
+                let mut n = x.nb_chapters as c_int;
+                sys::av_dynarray_add(&mut x.chapters as *mut _ as *mut c_void, &mut n, ch as *mut c_void);
+                x.nb_chapters = n as _;
+            }
         }
     }
     pub fn set_metadata(&mut self, meta: &[(String, String)]) {

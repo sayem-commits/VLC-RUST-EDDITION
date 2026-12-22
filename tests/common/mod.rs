@@ -178,7 +178,7 @@ impl Rig {
         while t0.elapsed().as_secs_f64() < secs {
             let ev = self.p.tick();
             self.events.extend(ev);
-            if let (Some(f), _) = self.p.frame(0.0) {
+            if let (Some(f), _) = self.p.frame(0.0, 0.0) {
                 self.note(f);
             }
             if done(self) {

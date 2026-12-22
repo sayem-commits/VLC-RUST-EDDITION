@@ -131,13 +131,16 @@ impl FrameQueue {
         true
     }
     /// Takes the newest frame due at `now`. With `force` the first frame is taken even if early.
-    pub fn take(&self, serial: u64, now: f64, force: bool) -> Due {
+    /// `slack` keeps pictures from being repeated and dropped in turns when they arrive at the
+    /// rate of the display: one is taken a little early, but another dropped only a little late.
+    pub fn take(&self, serial: u64, now: f64, slack: f64, force: bool) -> Due {
         let mut q = self.q.lock();
         let before = q.len();
         q.retain(|f| f.serial == serial);
         let mut d = Due { frame: None, next: None, skipped: 0 };
         while let Some(f) = q.front() {
-            if f.pts > now && !(force && d.frame.is_none()) {
+            let due = if d.frame.is_none() { now + slack } else { now - slack };
+            if f.pts > due && !(force && d.frame.is_none()) {
                 break;
             }
             d.skipped += d.frame.is_some() as usize;
@@ -158,5 +161,41 @@ impl FrameQueue {
     pub fn clear(&self) {
         self.q.lock().clear();
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shows video at `fps` on a display that refreshes `hz` times a second, whose frames start
+    /// up to `jitter` seconds late. Returns how often a picture was repeated or dropped.
+    fn play(fps: f64, hz: f64, jitter: f64, slack: f64) -> (usize, usize) {
+        let q = FrameQueue::default();
+        let (mut fed, mut seed, mut repeats, mut drops) = (0, 1u32, 0, 0);
+        for n in 0..(hz * 60.0) as usize {
+            while (fed as f64) < (n as f64 / hz + 0.5) * fps {
+                q.push(VideoFrame { frame: Frame::new(), pts: fed as f64 / fps, dur: 1.0 / fps, serial: 1 }, 1000, |_| true);
+                fed += 1;
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let now = n as f64 / hz + (seed >> 8) as f64 / (1 << 24) as f64 * jitter;
+            let d = q.take(1, now + 0.5 / hz, slack, false);
+            repeats += d.frame.is_none() as usize;
+            drops += d.skipped;
+        }
+        (repeats, drops)
+    }
+
+    #[test]
+    fn pictures_at_the_rate_of_the_display_come_evenly() {
+        // The rates drift past each other once in about 17 seconds; each time may cost one picture.
+        for (fps, hz) in [(60.0, 59.94), (59.94, 60.0), (60.0, 60.0), (120.0, 119.88)] {
+            let (repeats, drops) = play(fps, hz, 0.002, 0.2 / hz);
+            assert!(repeats + drops <= 9, "{fps} on {hz}: {repeats} repeated, {drops} dropped");
+        }
+        // Without slack it stutters.
+        let (r, d) = play(60.0, 59.94, 0.002, 0.0);
+        assert!(r + d > 50, "{r} {d}");
     }
 }

@@ -56,6 +56,7 @@ impl Screen {
         // OSMesa writes behind the compiler's back.
         std::hint::black_box(&self.buf)
     }
+    #[allow(dead_code)]
     pub fn at(&self, x: usize, y: usize) -> [u8; 3] {
         let i = (y * self.w + x) * 4;
         self.pixels()[i..i + 3].try_into().unwrap()

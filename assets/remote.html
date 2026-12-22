@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>VLC Rust remote</title>
+<style>
+:root { --bg:#0d0e12; --card:#15171d; --up:#1e2129; --hot:#292d37; --text:#f1f2f5; --dim:#a3a9b5; --faint:#727987; --accent:#ff7a1a; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+main { max-width:560px; margin:0 auto; padding:20px 16px calc(24px + env(safe-area-inset-bottom)); }
+.art { width:min(62vw,280px); aspect-ratio:1; margin:6px auto 18px; border-radius:18px; background:var(--up) center/cover; display:grid; place-items:center; box-shadow:0 18px 50px #0008; }
+.art svg { width:38%; fill:var(--accent); }
+.art.pic svg { display:none; }
+h1 { font-size:20px; margin:0; text-align:center; overflow-wrap:anywhere; }
+.sub { color:var(--dim); text-align:center; min-height:21px; }
+input[type=range] { -webkit-appearance:none; appearance:none; width:100%; height:28px; background:none; margin:0; }
+input[type=range]::-webkit-slider-runnable-track { height:6px; border-radius:3px; background:linear-gradient(to right,var(--accent) var(--at,0%),var(--hot) var(--at,0%)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:18px; height:18px; margin-top:-6px; border-radius:50%; background:#fff; border:5px solid var(--accent); }
+input[type=range]::-moz-range-track { height:6px; border-radius:3px; background:var(--hot); }
+input[type=range]::-moz-range-progress { height:6px; border-radius:3px; background:var(--accent); }
+input[type=range]::-moz-range-thumb { width:10px; height:10px; border-radius:50%; background:#fff; border:5px solid var(--accent); }
+.times { display:flex; justify-content:space-between; color:var(--faint); font-size:13px; font-variant-numeric:tabular-nums; }
+.row { display:flex; align-items:center; justify-content:center; gap:12px; margin:14px 0; }
+button { border:0; background:none; color:var(--text); font:inherit; cursor:pointer; border-radius:12px; }
+button:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.b { width:52px; height:52px; border-radius:50%; display:grid; place-items:center; }
+.b:active { background:var(--hot); }
+.b svg { width:26px; fill:currentColor; }
+.b.play { width:70px; height:70px; background:var(--accent); color:#fff; }
+.b.play svg { width:32px; }
+.b.on { color:var(--accent); }
+.vol { display:flex; align-items:center; gap:10px; background:var(--card); border-radius:14px; padding:4px 14px; }
+.vol span { width:48px; text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
+nav { display:flex; gap:6px; margin:20px 0 10px; }
+nav button { flex:1; padding:10px; background:var(--card); color:var(--dim); }
+nav button[aria-selected=true] { background:var(--up); color:var(--text); font-weight:600; }
+ul { list-style:none; margin:0; padding:0; }
+li button { width:100%; text-align:left; padding:11px 12px; display:flex; gap:10px; align-items:center; }
+li button:active { background:var(--hot); }
+li span:first-of-type { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+li small { color:var(--faint); }
+li .on { color:var(--accent); font-weight:600; }
+.none { color:var(--faint); padding:14px; text-align:center; }
+#off { position:fixed; inset:auto 0 0; padding:12px; background:#7a1f1f; text-align:center; display:none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="art" id="art"><svg viewBox="0 0 24 24"><path d="M9 18.5A3.5 3.5 0 1 1 7 15.3V5l13-2.5v12.8a3.5 3.5 0 1 1-2-3.1V6.6L9 8.4z"/></svg></div>
+  <h1 id="title">Nothing is playing</h1>
+  <div class="sub" id="sub"></div>
+  <input type="range" id="pos" min="0" max="1000" value="0" aria-label="Position">
+  <div class="times"><span id="now">0:00</span><span id="len">0:00</span></div>
+  <div class="row">
+    <button class="b" id="shuffle" aria-label="Shuffle"><svg viewBox="0 0 24 24"><path d="M16 3h5v5h-2V6.4l-4.6 4.6-1.4-1.4L17.6 5H16zM3 6.4 4.4 5l5.2 5.2-1.4 1.4zM16 19h1.6l-4.6-4.6 1.4-1.4 4.6 4.6V16h2v5h-5zM4.4 19 3 17.6 17.6 3 19 4.4z"/></svg></button>
+    <button class="b" data-c="pl_previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 5h2v14H6zm13 0v14l-10-7z"/></svg></button>
+    <button class="b play" id="play" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path id="playd" d="M7 4v16l13-8z"/></svg></button>
+    <button class="b" data-c="pl_next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 5h2v14h-2zM5 5l10 7-10 7z"/></svg></button>
+    <button class="b" id="repeat" aria-label="Repeat"><svg viewBox="0 0 24 24"><path d="M7 7h10V4l5 4-5 4V9H9v3H7zm10 10H7v3l-5-4 5-4v3h8v-3h2z"/></svg></button>
+  </div>
+  <div class="row">
+    <button class="b" data-c="seek&val=-10" aria-label="Back 10 seconds">−10</button>
+    <button class="b" data-c="seek&val=%2B10" aria-label="Forward 10 seconds">+10</button>
+    <button class="b" data-c="pl_stop" aria-label="Stop"><svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg></button>
+    <button class="b" id="full" data-c="fullscreen" aria-label="Full screen"><svg viewBox="0 0 24 24"><path d="M4 4h6v2H6v4H4zm10 0h6v6h-2V6h-4zM4 14h2v4h4v2H4zm14 0h2v6h-6v-2h4z"/></svg></button>
+  </div>
+  <div class="vol"><svg width="22" viewBox="0 0 24 24" fill="#a3a9b5"><path d="M3 9v6h4l5 5V4L7 9zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg><input type="range" id="vol" min="0" max="320" value="256" aria-label="Volume"><span id="volt">100 %</span></div>
+  <nav role="tablist"><button id="tq" role="tab" aria-selected="true">Queue</button><button id="tf" role="tab" aria-selected="false">Files</button></nav>
+  <ul id="list"></ul>
+</main>
+<div id="off">No connection to the player</div>
+<script>
+const $ = i => document.getElementById(i);
+const hms = t => { t = Math.max(0, Math.floor(t)); const h = Math.floor(t/3600), m = Math.floor(t/60)%60, s = t%60, p = n => String(n).padStart(2,'0'); return h ? h+':'+p(m)+':'+p(s) : m+':'+p(s); };
+let st = {}, drag = 0, tab = 'q', dir = '', art = null, plid = null;
+const fill = e => e.style.setProperty('--at', 100*(e.value-e.min)/(e.max-e.min)+'%');
+async function get(u) { const r = await fetch(u, {cache:'no-store'}); if (!r.ok) throw r.status; return r.json(); }
+async function cmd(c) { try { show(await get('/requests/status.json?command='+c)); } catch { $('off').style.display = 'block'; } }
+function show(s) {
+  st = s; $('off').style.display = 'none';
+  const m = (s.information && s.information.category && s.information.category.meta) || {};
+  $('title').textContent = s.state === 'stopped' ? 'Nothing is playing' : (m.title || m.filename || '');
+  $('sub').textContent = m.now_playing || [m.artist, m.album].filter(Boolean).join(' · ');
+  $('playd').setAttribute('d', s.state === 'playing' ? 'M6 4h4v16H6zm8 0h4v16h-4z' : 'M7 4v16l13-8z');
+  if (drag !== 1) { $('pos').value = Math.round((s.position||0)*1000); $('now').textContent = hms(s.time||0); fill($('pos')); }
+  $('len').textContent = s.length > 0 ? hms(s.length) : '';
+  if (drag !== 2) { $('vol').value = s.volume; $('volt').textContent = Math.round(s.volume/2.56)+' %'; fill($('vol')); }
+  $('shuffle').classList.toggle('on', !!s.random);
+  $('repeat').classList.toggle('on', !!(s.loop || s.repeat));
+  $('full').classList.toggle('on', !!s.fullscreen);
+  const a = s.state === 'stopped' ? null : s.currentplid;
+  if (a !== art) { art = a; const i = new Image(), u = '/art?'+a; $('art').className = 'art'; $('art').style.backgroundImage = ''; if (a !== null) { i.onload = () => { if (art === a) { $('art').className = 'art pic'; $('art').style.backgroundImage = 'url('+u+')'; } }; i.src = u; } }
+  if (tab === 'q' && s.currentplid !== plid) { plid = s.currentplid; list(); }
+}
+function line(name, hint, on, f) { const l = document.createElement('li'), b = document.createElement('button'), s = document.createElement('span'), h = document.createElement('small'); s.textContent = name; if (on) s.className = 'on'; h.textContent = hint; b.append(s, h); b.onclick = f; l.append(b); $('list').append(l); }
+function none(t) { const l = document.createElement('li'); l.className = 'none'; l.textContent = t; $('list').append(l); }
+async function list() {
+  if (tab === 'q') {
+    const p = await get('/requests/playlist.json'); if (tab !== 'q') return; $('list').textContent = '';
+    const v = ((p.children||[])[0]||{}).children||[];
+    for (const e of v) line(e.name, e.duration > 0 ? hms(e.duration) : '', e.current === 'current', () => cmd('pl_play&id='+e.id).then(() => setTimeout(list, 300)));
+    if (!v.length) none('The queue is empty');
+  } else {
+    const d = await get('/requests/browse.json?uri='+encodeURIComponent(dir)); if (tab !== 'f') return; $('list').textContent = '';
+    for (const e of d.element) line((e.type === 'dir' ? '📁 ' : '')+e.name, '', false, () => { if (e.type === 'dir') { dir = e.uri; list(); scrollTo({top:$('list').offsetTop-80}); } else cmd('in_play&input='+encodeURIComponent(e.uri)); });
+  }
+}
+document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => cmd(b.dataset.c));
+$('play').onclick = () => cmd(st.state === 'stopped' ? 'pl_play' : 'pl_pause');
+$('shuffle').onclick = () => cmd('pl_random');
+$('repeat').onclick = () => cmd(st.repeat ? 'pl_repeat' : 'pl_loop');
+$('pos').oninput = e => { drag = 1; fill(e.target); $('now').textContent = hms(e.target.value/1000*(st.length||0)); };
+$('pos').onchange = e => { cmd('seek&val='+(e.target.value/10)+'%25').finally(() => drag = 0); };
+$('vol').oninput = e => { drag = 2; fill(e.target); $('volt').textContent = Math.round(e.target.value/2.56)+' %'; };
+$('vol').onchange = e => { cmd('volume&val='+e.target.value).finally(() => drag = 0); };
+for (const [i, t] of [['tq','q'],['tf','f']]) $(i).onclick = () => { tab = t; $('tq').setAttribute('aria-selected', t === 'q'); $('tf').setAttribute('aria-selected', t === 'f'); list(); };
+async function poll() { if (!document.hidden) try { show(await get('/requests/status.json')); } catch { $('off').style.display = 'block'; } setTimeout(poll, 1000); }
+poll(); list().catch(() => {});
+</script>
+</body>
+</html>

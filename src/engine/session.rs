@@ -79,8 +79,6 @@ pub struct Session {
     pub clock: Clock,
     pub frames: FrameQueue,
     pub subs: Mutex<Store>,
-    /// Fonts that came with the media.
-    pub fonts: Mutex<Vec<Vec<u8>>>,
     pub stats: Stats,
     pub(super) state: Mutex<State>,
     pub(super) info: OnceLock<Arc<MediaInfo>>,
@@ -119,6 +117,8 @@ pub struct Session {
     pub(super) first_shown: AtomicU64,
     pub(super) hw_name: Mutex<Option<String>>,
     pub(super) decoder_name: Mutex<String>,
+    /// What a radio station says it is playing.
+    pub(super) now_playing: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -132,7 +132,6 @@ impl Session {
             clock: Clock::new(speed, paused, delay),
             frames: FrameQueue::default(),
             subs: Mutex::default(),
-            fonts: Mutex::default(),
             stats: Stats::default(),
             state: Mutex::new(State::Opening),
             info: OnceLock::new(),
@@ -165,6 +164,7 @@ impl Session {
             first_shown: AtomicU64::new(0),
             hw_name: Mutex::new(None),
             decoder_name: Mutex::default(),
+            now_playing: Mutex::default(),
         }
     }
     pub fn info(&self) -> Option<&Arc<MediaInfo>> {
@@ -208,6 +208,9 @@ impl Session {
     /// Hardware decoder in use, if any.
     pub fn hw_name(&self) -> Option<String> {
         self.hw_name.lock().clone()
+    }
+    pub fn now_playing(&self) -> Option<String> {
+        self.now_playing.lock().clone()
     }
     pub fn decoder_name(&self) -> String {
         self.decoder_name.lock().clone()

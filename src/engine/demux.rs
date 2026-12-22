@@ -145,7 +145,6 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         return Err("there is nothing to play in this file".into());
     }
     let info = Arc::new(info);
-    *s.fonts.lock() = attached_fonts(&input);
     let _ = s.info.set(info.clone());
 
     let sel = Selection { video: pick_video(&input, &info), audio: pick_audio(&input, &info, &set) };
@@ -229,24 +228,6 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         let _ = std::thread::Builder::new().name("subtitles".into()).spawn(move || load_sidecars(&s2));
     }
     Ok(d)
-}
-
-/// Fonts stored in the file for its subtitles.
-fn attached_fonts(input: &Input) -> Vec<Vec<u8>> {
-    let mut out = vec![];
-    for i in 0..input.streams().len() {
-        let st = input.stream(i);
-        let par = unsafe { &*st.codecpar };
-        if par.codec_type != sys::AVMediaType::AVMEDIA_TYPE_ATTACHMENT || par.extradata.is_null() || par.extradata_size <= 0 {
-            continue;
-        }
-        let tag = |k: &str| ff::dict_items(st.metadata).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|x| x.1.to_lowercase()).unwrap_or_default();
-        let (name, mime) = (tag("filename"), tag("mimetype"));
-        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| name.ends_with(e)) || mime.contains("font") {
-            out.push(unsafe { std::slice::from_raw_parts(par.extradata, par.extradata_size as usize) }.to_vec());
-        }
-    }
-    out
 }
 
 fn describe(e: ff::Error, net: bool) -> String {
@@ -382,6 +363,9 @@ impl Demux {
             match self.input.read(&mut pkt) {
                 Ok(()) => {
                     errors = 0;
+                    if self.info.network && let Some(m) = self.input.new_metadata() {
+                        self.announce(&m);
+                    }
                     self.route(std::mem::take(&mut pkt));
                     self.s.check_buffering();
                 }
@@ -406,6 +390,19 @@ impl Demux {
         }
         if let Some(r) = self.rec.take() {
             r.finish(&self.s);
+        }
+    }
+
+    /// Radio stations name the song that is on in between the sound.
+    fn announce(&self, m: &[(String, String)]) {
+        let get = |k: &str| m.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+        let t = get("StreamTitle").or_else(|| match (get("artist"), get("title")) {
+            (Some(a), Some(t)) => Some(format!("{a} – {t}")),
+            (_, t) => t,
+        });
+        if t.is_some() && *self.s.now_playing.lock() != t {
+            *self.s.now_playing.lock() = t;
+            self.s.notify();
         }
     }
 
@@ -685,7 +682,7 @@ impl Recorder {
         *s.recording.lock() = None;
         let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match self.mux.finish() {
-            Ok(()) => s.notice(format!("Recording saved: {name}")),
+            Ok(()) => log::info!("recording saved: {name}"),
             Err(e) => s.notice(format!("Recording could not be finished: {e}")),
         }
     }

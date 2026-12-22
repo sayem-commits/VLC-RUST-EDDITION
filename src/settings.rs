@@ -122,6 +122,8 @@ pub struct Settings {
     pub subs_autoload: bool,
     pub sub_languages: String,
     pub sub_encoding: String,
+    /// Move dialogue up while the controls are visible.
+    pub subs_lift: bool,
     pub sub_style: SubStyle,
 
     // Network
@@ -206,6 +208,7 @@ impl Default for Settings {
             subs_autoload: true,
             sub_languages: String::new(),
             sub_encoding: String::new(),
+            subs_lift: true,
             sub_style: SubStyle::default(),
             network_caching_ms: 1500,
             user_agent: String::new(),

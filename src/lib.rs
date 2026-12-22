@@ -1,11 +1,17 @@
 //! VLC Rust Edition: a media player built on FFmpeg, egui and a native audio engine.
 
+pub mod app;
 pub mod audio;
+pub mod convert;
 pub mod engine;
 pub mod ff;
+pub mod instance;
 pub mod logging;
+pub mod online;
 pub mod playlist;
+pub mod remote;
 pub mod settings;
+pub mod still;
 pub mod subtitle;
 pub mod video;
 

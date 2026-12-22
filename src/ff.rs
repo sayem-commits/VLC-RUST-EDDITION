@@ -114,6 +114,10 @@ pub fn init() {
 pub fn version() -> String {
     cstr(unsafe { sys::av_version_info() })
 }
+/// The options FFmpeg was built with, which tell what it can do.
+pub fn configuration() -> String {
+    cstr(unsafe { sys::avutil_configuration() })
+}
 
 pub fn q2d(r: AVRational) -> f64 {
     if r.den == 0 { 0.0 } else { r.num as f64 / r.den as f64 }
@@ -383,6 +387,14 @@ pub fn pix_fmt_by_name(name: &str) -> AVPixelFormat {
     unsafe { sys::av_get_pix_fmt(c(name).as_ptr()) }
 }
 
+/// Which speakers the channels are for, a bit for each as Windows has them. 0 if that says nothing.
+pub fn speakers(l: &sys::AVChannelLayout) -> u32 {
+    let l = Layout::copy_of(l);
+    let mask = if l.0.order == sys::AVChannelOrder::AV_CHANNEL_ORDER_NATIVE { unsafe { l.0.u.mask } } else { 0 };
+    // Windows knows the first 18.
+    if mask >> 18 == 0 { mask as u32 } else { 0 }
+}
+
 /// An owned channel layout.
 pub struct Layout(pub sys::AVChannelLayout);
 unsafe impl Send for Layout {}
@@ -399,6 +411,11 @@ impl Layout {
         if l.order == sys::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC && l.nb_channels > 0 {
             return Layout::default_for(l.nb_channels as usize);
         }
+        Layout(l)
+    }
+    pub fn of_speakers(mask: u32) -> Layout {
+        let mut l: sys::AVChannelLayout = unsafe { std::mem::zeroed() };
+        unsafe { sys::av_channel_layout_from_mask(&mut l, mask as u64) };
         Layout(l)
     }
     pub fn describe(l: &sys::AVChannelLayout) -> String {
@@ -995,22 +1012,37 @@ impl Resampler {
         out_channels: usize,
         mix: MixOptions,
     ) -> Result<Self> {
+        Self::for_speakers(in_layout, in_fmt, in_rate, out_rate, out_channels, 0, mix)
+    }
+
+    /// For a device that has said which speakers its channels are, or 0.
+    pub fn for_speakers(in_layout: &sys::AVChannelLayout, in_fmt: AVSampleFormat, in_rate: i32, out_rate: i32, out_channels: usize, speakers: u32, mix: MixOptions) -> Result<Self> {
         unsafe {
             let il = Layout::copy_of(in_layout);
-            let ol = if il.0.nb_channels as usize == out_channels { Layout::copy_of(&il.0) } else { Layout::default_for(out_channels) };
+            let ol = if speakers != 0 {
+                Layout::of_speakers(speakers)
+            } else if il.0.nb_channels as usize == out_channels {
+                Layout::copy_of(&il.0)
+            } else {
+                Layout::default_for(out_channels)
+            };
+            // Channels without speakers of their own, or that no speaker is there for, go through in order.
+            let ol = if il.0.nb_channels as usize == out_channels && self::speakers(&il.0) == 0 { Layout::copy_of(&il.0) } else { ol };
             let mut ctx = ptr::null_mut();
             let flt = AVSampleFormat::AV_SAMPLE_FMT_FLT;
             check(sys::swr_alloc_set_opts2(&mut ctx, &ol.0, flt, out_rate, &il.0, in_fmt, in_rate, 0, ptr::null_mut()))?;
-            let mut r = Resampler {
-                ctx,
-                in_rate,
-                out_rate,
-                out_channels,
-                passthrough: in_rate == out_rate && il.0.nb_channels as usize == out_channels,
-            };
+            let same = sys::av_channel_layout_compare(&il.0, &ol.0) == 0;
+            let mut r = Resampler { ctx, in_rate, out_rate, out_channels, passthrough: in_rate == out_rate && same };
             let set = |k: &CStr, v: String| sys::av_opt_set(ctx as *mut c_void, k.as_ptr(), c(&v).as_ptr(), 0);
             let lin = |db: f32| if db <= -100.0 { 0.0 } else { 10f64.powf(db as f64 / 20.0) };
-            if il.0.nb_channels as usize > out_channels {
+            const LEFT_RIGHT: u32 = 3;
+            const CENTER: u32 = 4;
+            if self::speakers(&il.0) == CENTER && self::speakers(&ol.0) & (LEFT_RIGHT | CENTER) == LEFT_RIGHT {
+                // One voice for both sides: the very same samples, not 3 dB less as FFmpeg would have it.
+                let mut m = vec![0f64; out_channels];
+                m[..2].fill(1.0);
+                check(sys::swr_set_matrix(ctx, m.as_ptr(), 1))?;
+            } else if !same {
                 set(c"center_mix_level", lin(mix.center_db).to_string());
                 set(c"surround_mix_level", lin(mix.surround_db).to_string());
                 set(c"lfe_mix_level", lin(mix.lfe_db).to_string());

@@ -97,7 +97,7 @@ jobs:
         run: ./.github/libraries.sh
       - name: Use it
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: 25
         run: |
           Start-Process -Wait (Get-ChildItem dist -Recurse -Filter *-setup.exe | Select-Object -First 1).FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           .\.github\try\windows.ps1 -Out "$env:RUNNER_TEMP\out"

@@ -26,11 +26,12 @@ pub struct Spec {
     /// Silence with a short tone at this second, instead of numbered samples.
     pub tone_at: Option<f64>,
     pub float: bool,
+    pub rate: i32,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { size: (W, H), fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, first_picture: 0, tone_at: None, float: false }
+        Spec { size: (W, H), fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, first_picture: 0, tone_at: None, float: false, rate: RATE }
     }
 }
 
@@ -105,10 +106,10 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     });
     let mut a = s.audio.map(|c| {
         Encoder::open(c, &[], gh, |x| unsafe {
-            x.sample_rate = RATE;
+            x.sample_rate = s.rate;
             x.sample_fmt = if s.float { sys::AVSampleFormat::AV_SAMPLE_FMT_FLTP } else { sys::AVSampleFormat::AV_SAMPLE_FMT_S16 };
             sys::av_channel_layout_default(&mut x.ch_layout, 2);
-            x.time_base = sys::AVRational { num: 1, den: RATE };
+            x.time_base = sys::AVRational { num: 1, den: s.rate };
         })
         .unwrap()
     });
@@ -116,7 +117,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     let ai = a.as_ref().map(|e| m.add_encoder(e, &[]).unwrap());
     m.start(&[]).unwrap();
     let fps = s.fps.0 as f64 / s.fps.1 as f64;
-    let (frames, samples) = ((s.secs * fps).round() as i64, (s.secs * RATE as f64) as i64);
+    let (frames, samples) = ((s.secs * fps).round() as i64, (s.secs * s.rate as f64) as i64);
     let block = a.as_ref().map_or(1024, |e| if e.raw().frame_size > 0 { e.raw().frame_size } else { 1024 }) as i64;
     let (mut n, mut at) = (0, 0);
     let pump = |e: &mut Encoder, i: usize, m: &mut Muxer| {
@@ -126,7 +127,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
         }
     };
     while n < frames || at < samples {
-        if let (Some(e), true) = (&mut v, n < frames && (n as f64 / fps <= at as f64 / RATE as f64 || at >= samples || a.is_none())) {
+        if let (Some(e), true) = (&mut v, n < frames && (n as f64 / fps <= at as f64 / s.rate as f64 || at >= samples || a.is_none())) {
             let mut f = Frame::video(sys::AVPixelFormat::AV_PIX_FMT_YUV420P, s.size.0, s.size.1).unwrap();
             paint(&mut f, n as u32 + s.first_picture);
             f.raw_mut().pts = n;
@@ -136,7 +137,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
         } else if let (Some(e), true) = (&mut a, at < samples) {
             let k = block.min(samples - at);
             let fmt = if s.float { sys::AVSampleFormat::AV_SAMPLE_FMT_FLTP } else { sys::AVSampleFormat::AV_SAMPLE_FMT_S16 };
-            let mut f = Frame::audio(fmt, RATE, 2, k as i32).unwrap();
+            let mut f = Frame::audio(fmt, s.rate, 2, k as i32).unwrap();
             f.raw_mut().pts = at;
             let mut whole = vec![0i16; k as usize * 2];
             let d = &mut whole[..];
@@ -144,7 +145,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
                 let v = match s.tone_at {
                     None => code(at + i + s.first_sample),
                     Some(t) => {
-                        let u = (at + i) as f64 / RATE as f64 - t;
+                        let u = (at + i) as f64 / s.rate as f64 - t;
                         [if (0.0..0.02).contains(&u) { ((u * 1000.0 * std::f64::consts::TAU).sin() * 16000.0) as i16 } else { 0 }; 2]
                     }
                 };

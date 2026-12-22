@@ -1,10 +1,10 @@
-//! Audio output: a lock-free ring buffer feeding a real-time callback, and the clock derived
-//! from what is actually being heard.
+//! Audio output: a lock-free ring buffer feeding a real-time thread, and the clock derived from what
+//! is actually being heard.
 
 pub mod dsp;
+pub mod pcm;
 pub mod stretch;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dsp::{Chain, DspParams};
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -75,6 +75,12 @@ pub struct Sink {
     pub device: String,
     /// False when no usable sound device exists and time is only simulated.
     pub audible: bool,
+    /// Which speakers the channels are for, a bit for each. 0 for the usual ones.
+    pub speakers: u32,
+    /// How the device takes the sound, for the statistics.
+    pub form: String,
+    /// What the user should know about how it was opened.
+    pub note: Option<String>,
     ring: Ring,
     owner: Mutex<u64>,
     write: AtomicU64,
@@ -101,12 +107,18 @@ pub struct Sink {
 
 impl Sink {
     pub fn new(rate: u32, channels: usize, device: String, audible: bool) -> Arc<Sink> {
+        Arc::new(Self::make(rate, channels, device, audible))
+    }
+    fn make(rate: u32, channels: usize, device: String, audible: bool) -> Sink {
         let frames = (rate as u64 / 2).next_power_of_two();
-        Arc::new(Sink {
+        Sink {
             rate,
             channels,
             device,
             audible,
+            speakers: 0,
+            form: String::new(),
+            note: None,
             ring: Ring { buf: (0..frames as usize * channels).map(|_| UnsafeCell::new(0.0)).collect(), frames },
             owner: Mutex::new(0),
             write: AtomicU64::new(0),
@@ -127,11 +139,19 @@ impl Sink {
             scope: Scope::new(),
             latency_us: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-        })
+        }
+    }
+    /// For a device that says itself which speakers it has.
+    pub fn for_device(rate: u32, speakers: u32, device: String, form: String, note: Option<String>) -> Arc<Sink> {
+        Arc::new(Sink { speakers, form, note, ..Self::make(rate, speakers.count_ones() as usize, device, true) })
     }
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Relaxed)
+    }
+    /// The device cannot go on; whoever uses it should open it again.
+    pub fn fail(&self) {
+        self.dead.store(true, Relaxed);
     }
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Release);
@@ -479,6 +499,11 @@ impl Renderer {
         q
     }
 
+    /// True once whatever was playing has faded out.
+    pub fn is_silent(&self) -> bool {
+        self.env <= 0.0
+    }
+
     /// Fills `out`; its first frame will be heard `latency` seconds from now.
     pub fn render(&mut self, out: &mut [f32], latency: f64) {
         let t0 = now_ns();
@@ -610,43 +635,18 @@ impl Renderer {
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
-    pub channels: u16,
 }
 
 /// Output devices as offered to the user. May take a while on some systems.
 pub fn devices() -> Vec<DeviceInfo> {
-    quiet_alsa();
-    let mut out: Vec<DeviceInfo> = vec![];
-    let host = cpal::default_host();
-    let Ok(list) = host.output_devices() else { return out };
-    for d in list {
-        let Ok(id) = d.id() else { continue };
-        let raw = id.id().to_string();
-        // ALSA lists dozens of aliases for the same card; keep those that make sense to pick.
-        if cfg!(target_os = "linux") && !["default", "pipewire", "pulse", "jack", "hw:", "plughw:", "hdmi:", "surround51:", "surround71:", "iec958:", "front:"].iter().any(|p| raw.starts_with(p)) {
-            continue;
-        }
-        let name = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| raw.clone());
-        let channels = d.default_output_config().map(|c| c.channels()).unwrap_or(2);
-        let name = if out.iter().any(|o| o.name == name) { format!("{name} ({raw})") } else { name };
-        out.push(DeviceInfo { id: raw, name, channels });
-    }
-    out
+    #[cfg(windows)]
+    return crate::win::sound::devices();
+    #[cfg(not(windows))]
+    vec![]
 }
 
-/// alsa-lib prints to stderr while devices are probed; that is noise for the user.
-fn quiet_alsa() {
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::{c_char, c_int};
-        type Handler = unsafe extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char);
-        unsafe extern "C" fn ignore(_: *const c_char, _: c_int, _: *const c_char, _: c_int, _: *const c_char) {}
-        unsafe extern "C" {
-            fn snd_lib_error_set_handler(h: Option<Handler>) -> c_int;
-        }
-        unsafe { snd_lib_error_set_handler(Some(ignore)) };
-    }
-}
+/// Grows whenever a device comes or goes.
+pub static DEVICE_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -654,10 +654,10 @@ pub struct Request {
     pub device: Option<String>,
     pub source_rate: u32,
     pub source_channels: usize,
-    /// 0 uses the device's own rate.
-    pub rate: u32,
-    /// Run the device at the rate of the source when it can.
-    pub match_source: bool,
+    /// The speakers of the source, a bit for each. 0 if they have no such bits.
+    pub source_speakers: u32,
+    /// Have the device to ourselves and run it the way the source is, if it can.
+    pub exclusive: bool,
     /// 0 follows the device.
     pub channels: usize,
 }
@@ -666,6 +666,10 @@ enum Cmd {
     Open(Request, Sender<Arc<Sink>>),
     Idle(bool),
     Close(Option<Sender<()>>),
+    /// A device has come or gone, or another one is the default now.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Changed,
+    Quit,
 }
 
 /// Owns the device from its own thread, so that slow drivers never stall the interface.
@@ -679,10 +683,17 @@ impl Default for Output {
     }
 }
 
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+    }
+}
+
 impl Output {
     pub fn new() -> Self {
         let (tx, rx) = channel();
-        std::thread::Builder::new().name("audio-device".into()).spawn(move || device_thread(rx)).expect("cannot start a thread");
+        let news = tx.clone();
+        std::thread::Builder::new().name("audio-device".into()).spawn(move || device_thread(rx, news)).expect("cannot start a thread");
         Output { tx }
     }
     /// Opens a stream suited to the source, replacing the previous one.
@@ -714,57 +725,96 @@ impl Output {
 }
 
 enum Running {
-    Device(cpal::Stream),
+    #[cfg(windows)]
+    Device(crate::win::sound::Stream),
     Null(Arc<AtomicBool>, Option<JoinHandle<()>>),
 }
 impl Running {
     fn stop(self) {
-        if let Running::Null(q, t) = self {
-            q.store(true, Relaxed);
-            let _ = t.map(|t| t.join());
+        match self {
+            #[cfg(windows)]
+            Running::Device(s) => drop(s),
+            Running::Null(q, t) => {
+                q.store(true, Relaxed);
+                let _ = t.map(|t| t.join());
+            }
+        }
+    }
+    fn idle(&self, on: bool) {
+        match self {
+            #[cfg(windows)]
+            Running::Device(s) => s.idle(on),
+            Running::Null(..) => log::trace!("audio idle({on})"),
+        }
+    }
+    /// The device it plays through.
+    fn id(&self) -> Option<&str> {
+        match self {
+            #[cfg(windows)]
+            Running::Device(s) => Some(&s.id),
+            Running::Null(..) => None,
         }
     }
 }
 
-fn device_thread(rx: Receiver<Cmd>) {
-    let mut cur: Option<Running> = None;
+/// The device that would be opened now.
+fn target(_wish: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    return crate::win::sound::target(_wish);
+    #[cfg(not(windows))]
+    None
+}
+
+fn device_thread(rx: Receiver<Cmd>, news: Sender<Cmd>) {
+    let mut cur: Option<(Request, Arc<Sink>, Running)> = None;
+    let stop = |c: &mut Option<(Request, Arc<Sink>, Running)>| {
+        if let Some((_, _, r)) = c.take() {
+            r.stop();
+        }
+    };
+    #[cfg(windows)]
+    let _watch = crate::win::sound::Watch::new(move || {
+        DEVICE_CHANGES.fetch_add(1, Relaxed);
+        let _ = news.send(Cmd::Changed);
+    });
+    #[cfg(not(windows))]
+    drop(news);
     while let Ok(c) = rx.recv() {
         match c {
             Cmd::Open(req, reply) => {
-                if let Some(r) = cur.take() {
-                    r.stop();
-                }
-                let (sink, r) = match open_device(&req) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::warn!("no sound output: {e}");
-                        open_null(req.source_rate, 2)
-                    }
-                };
-                cur = Some(r);
-                let _ = reply.send(sink);
+                stop(&mut cur);
+                let (sink, r) = open_device(&req).unwrap_or_else(|e| {
+                    log::warn!("no sound output: {e}");
+                    open_null(req.source_rate, 2, format!("No sound: {e}"))
+                });
+                let _ = reply.send(sink.clone());
+                cur = Some((req, sink, r));
             }
             Cmd::Idle(on) => {
-                if let Some(Running::Device(s)) = &cur {
-                    let r = if on { s.pause() } else { s.play() };
-                    if let Err(e) = r {
-                        log::debug!("audio idle({on}): {e}");
-                    }
+                if let Some((_, _, r)) = &cur {
+                    r.idle(on);
                 }
             }
             Cmd::Close(reply) => {
-                if let Some(r) = cur.take() {
-                    r.stop();
-                }
+                stop(&mut cur);
                 if let Some(t) = reply {
                     let _ = t.send(());
                 }
             }
+            Cmd::Changed => {
+                if let Some((req, sink, r)) = &cur
+                    && !sink.is_dead()
+                    && !req.device.as_ref().is_some_and(|d| d.starts_with(FILE_DEVICE))
+                    && target(req.device.as_deref()).as_deref() != r.id()
+                {
+                    log::info!("another sound device is to be used now");
+                    sink.fail();
+                }
+            }
+            Cmd::Quit => break,
         }
     }
-    if let Some(r) = cur {
-        r.stop();
-    }
+    stop(&mut cur);
 }
 
 /// Runs a renderer in real time without a device. The samples go to `out`, if given.
@@ -796,17 +846,19 @@ fn run_clocked(sink: Arc<Sink>, mut out: Option<WavFile>) -> Running {
     Running::Null(quit, t.ok())
 }
 
-fn open_null(rate: u32, ch: usize) -> (Arc<Sink>, Running) {
-    let sink = Sink::new(rate.max(8000), ch, "No sound output".into(), false);
+fn open_null(rate: u32, ch: usize, note: String) -> (Arc<Sink>, Running) {
+    let sink = Arc::new(Sink { note: Some(note), ..Sink::make(rate.max(8000), ch, "No sound output".into(), false) });
     (sink.clone(), run_clocked(sink, None))
 }
 
-/// Prefix of device names that write the sound to a WAV file instead of playing it.
+/// Prefix of device names that write the sound to a WAV file instead of playing it. A `%` in the name
+/// becomes the sample rate.
 pub const FILE_DEVICE: &str = "file:";
 
 fn open_file(req: &Request, path: &str) -> std::io::Result<(Arc<Sink>, Running)> {
-    let rate = if req.rate != 0 { req.rate } else { req.source_rate.max(8000) };
+    let rate = req.source_rate.max(8000);
     let ch = if req.channels != 0 { req.channels.min(dsp::MAX_CH) } else { req.source_channels.clamp(1, dsp::MAX_CH) };
+    let path = &path.replace('%', &rate.to_string());
     let out = WavFile::create(path, rate, ch)?;
     let sink = Sink::new(rate, ch, format!("File {path}"), true);
     Ok((sink.clone(), run_clocked(sink, Some(out))))
@@ -851,159 +903,14 @@ impl Drop for WavFile {
     }
 }
 
-type AnyError = Box<dyn std::error::Error + Send + Sync>;
-
-fn open_device(req: &Request) -> Result<(Arc<Sink>, Running), AnyError> {
+fn open_device(req: &Request) -> Result<(Arc<Sink>, Running), String> {
     if let Some(p) = req.device.as_deref().and_then(|d| d.strip_prefix(FILE_DEVICE)) {
-        return Ok(open_file(req, p)?);
+        return open_file(req, p).map_err(|e| e.to_string());
     }
-    quiet_alsa();
-    let host = cpal::default_host();
-    let mut dev = None;
-    if let Some(id) = &req.device {
-        dev = host.output_devices()?.find(|d| d.id().is_ok_and(|i| i.id() == id));
-        if dev.is_none() {
-            log::warn!("audio device {id} is gone, using the default one");
-        }
-    }
-    let dev = dev.or_else(|| host.default_output_device()).ok_or("no output device")?;
-    let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "Default".into());
-    let def = dev.default_output_config()?;
-    let ranges: Vec<_> = dev.supported_output_configs().map(|c| c.collect()).unwrap_or_default();
-    let offers = |ch: u16, rate: u32| ranges.iter().any(|r| r.channels() == ch && r.min_sample_rate() <= rate && rate <= r.max_sample_rate());
-
-    let auto_ch = def.channels().clamp(1, dsp::MAX_CH as u16);
-    let mut plans = vec![];
-    let want_ch = if req.channels == 0 { auto_ch } else { req.channels.min(dsp::MAX_CH) as u16 };
-    let want_rate = if req.rate != 0 {
-        req.rate
-    } else if req.match_source && offers(want_ch, req.source_rate) {
-        req.source_rate
-    } else {
-        def.sample_rate()
-    };
-    plans.push((want_ch, want_rate));
-    plans.push((want_ch, def.sample_rate()));
-    plans.push((auto_ch, def.sample_rate()));
-    plans.push((2, 48000));
-    plans.dedup();
-
-    let mut last: AnyError = "no usable format".into();
-    for (ch, rate) in plans {
-        // The most precise format the device takes at this rate and layout.
-        let mut fmts: Vec<cpal::SampleFormat> = ranges
-            .iter()
-            .filter(|r| r.channels() == ch && r.min_sample_rate() <= rate && rate <= r.max_sample_rate())
-            .map(|r| r.sample_format())
-            .collect();
-        fmts.sort_by_key(|f| match f {
-            cpal::SampleFormat::F32 => 0,
-            cpal::SampleFormat::I32 => 1,
-            cpal::SampleFormat::I24 => 2,
-            cpal::SampleFormat::F64 => 3,
-            cpal::SampleFormat::I16 => 4,
-            cpal::SampleFormat::U16 => 5,
-            cpal::SampleFormat::U8 => 6,
-            _ => 9,
-        });
-        fmts.dedup();
-        if fmts.is_empty() {
-            fmts.push(def.sample_format());
-        }
-        // A roomier buffer than the default on Linux, where the callback has no real-time priority.
-        let sizes: &[cpal::BufferSize] =
-            if cfg!(target_os = "linux") { &[cpal::BufferSize::Fixed(2048), cpal::BufferSize::Default] } else { &[cpal::BufferSize::Default] };
-        for f in fmts {
-            for size in sizes {
-                let cfg = cpal::StreamConfig { channels: ch, sample_rate: rate, buffer_size: *size };
-                let sink = Sink::new(rate, ch as usize, name.clone(), true);
-                match build(&dev, cfg, f, &sink).and_then(|s| {
-                    s.play()?;
-                    Ok(s)
-                }) {
-                    Ok(s) => {
-                        log::info!("audio: {name}, {rate} Hz, {ch} channels, {f:?}");
-                        return Ok((sink, Running::Device(s)));
-                    }
-                    Err(e) => last = e.into(),
-                }
-            }
-        }
-    }
-    Err(last)
-}
-
-fn build(dev: &cpal::Device, cfg: cpal::StreamConfig, f: cpal::SampleFormat, sink: &Arc<Sink>) -> Result<cpal::Stream, cpal::Error> {
-    use cpal::SampleFormat as F;
-    match f {
-        F::F32 => build_as::<f32>(dev, cfg, sink, |x, _| x),
-        F::F64 => build_as::<f64>(dev, cfg, sink, |x, _| x as f64),
-        F::I32 => build_as::<i32>(dev, cfg, sink, |x, _| (x as f64 * 2147483647.0) as i32),
-        F::I24 => build_as::<cpal::I24>(dev, cfg, sink, |x, _| cpal::I24::new((x as f64 * 8388607.0).round() as i32).unwrap_or(cpal::I24::new(0).unwrap())),
-        F::I16 => build_as::<i16>(dev, cfg, sink, |x, d| (x * 32767.0 + d).round().clamp(-32768.0, 32767.0) as i16),
-        F::U16 => build_as::<u16>(dev, cfg, sink, |x, d| (x * 32767.0 + 32768.0 + d).round().clamp(0.0, 65535.0) as u16),
-        F::U8 => build_as::<u8>(dev, cfg, sink, |x, d| (x * 127.0 + 128.0 + d).round().clamp(0.0, 255.0) as u8),
-        _ => Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig)),
-    }
-}
-
-/// ALSA orders surround channels differently from FFmpeg.
-fn device_order(ch: usize) -> [usize; dsp::MAX_CH] {
-    if cfg!(target_os = "linux") && ch >= 6 { [0, 1, 4, 5, 2, 3, 6, 7] } else { [0, 1, 2, 3, 4, 5, 6, 7] }
-}
-
-fn build_as<T: cpal::SizedSample + Send + 'static>(
-    dev: &cpal::Device,
-    cfg: cpal::StreamConfig,
-    sink: &Arc<Sink>,
-    conv: fn(f32, f32) -> T,
-) -> Result<cpal::Stream, cpal::Error> {
-    let mut r = Renderer::new(sink.clone());
-    let mut buf = Vec::with_capacity(65536);
-    let ch = cfg.channels as usize;
-    let order = device_order(ch);
-    let mut seed = 0x2545F491u32;
-    // Triangular dither turns rounding error into a faint, steady hiss instead of distortion.
-    let mut dither = move || {
-        let mut n = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as f32 / u32::MAX as f32
-        };
-        n() - n()
-    };
-    let bad = sink.clone();
-    dev.build_output_stream::<T, _, _>(
-        cfg,
-        move |out, info| {
-            let t = info.timestamp();
-            let lat = t.playback.duration_since(t.callback).as_secs_f64().min(2.0);
-            buf.clear();
-            buf.resize(out.len(), 0.0);
-            r.render(&mut buf, lat);
-            for (o, f) in out.chunks_exact_mut(ch).zip(buf.chunks_exact(ch)) {
-                for (c, o) in o.iter_mut().enumerate() {
-                    let x = f[order[c]];
-                    // Digital silence stays silent.
-                    *o = conv(x, if x == 0.0 { 0.0 } else { dither() });
-                }
-            }
-        },
-        move |e| match e.kind() {
-            cpal::ErrorKind::Xrun => {
-                bad.underruns.fetch_add(1, Relaxed);
-            }
-            cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
-            k => {
-                log::warn!("audio device: {e}");
-                if matches!(k, cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::BackendError) {
-                    bad.dead.store(true, Relaxed);
-                }
-            }
-        },
-        None,
-    )
+    #[cfg(windows)]
+    return crate::win::sound::open(req).map(|(k, s)| (k, Running::Device(s)));
+    #[cfg(not(windows))]
+    Err("only Windows is supported".into())
 }
 
 #[cfg(test)]

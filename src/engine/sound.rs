@@ -165,15 +165,25 @@ impl Sound {
     }
 
     /// Gets hold of the device and starts a new stretch of sound at `start`.
-    fn begin(&mut self, start: f64, rate: i32, channels: usize) {
+    fn begin(&mut self, start: f64, rate: i32, channels: usize, speakers: u32) {
         let after = self.s.after.lock().take();
         if let Some(prev) = &after {
             // Gapless: append right behind the last sample of the previous track.
             while !prev.stopped() && prev.audio_done.load(Acquire) != prev.epoch() && !self.stale() {
                 std::thread::sleep(Duration::from_millis(3));
             }
+            if !self.s.route.fits(rate, channels, speakers) {
+                // The device will be opened anew, and what of the previous track is still in it would be lost.
+                self.s.waits.store(true, Release);
+                while !prev.stopped() && !self.stale() && prev.sink.lock().clone().is_some_and(|k| !k.is_dead() && !k.drained()) {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
         }
-        let Some(sink) = self.s.route.acquire(rate, channels, || !self.s.stopped()) else { return };
+        let Some((sink, news)) = self.s.route.acquire(rate, channels, speakers, || !self.s.stopped()) else { return };
+        if let Some(n) = news {
+            self.s.notice(n);
+        }
         if self.w.as_ref().is_none_or(|w| !Arc::ptr_eq(&w.sink, &sink) || !w.is_owner()) {
             let Some(w) = sink.claim_if(|| !self.s.stopped()) else { return };
             self.w = Some(w);
@@ -193,7 +203,7 @@ impl Sound {
 
     fn begin_silent(&mut self) {
         if let Some(t) = self.start_point(None) {
-            self.begin(t, 48000, 2);
+            self.begin(t, 48000, 2, 0);
             if let Some(w) = &self.w {
                 w.end();
             }
@@ -228,7 +238,7 @@ impl Sound {
             if t + dur <= start + 1e-6 {
                 return;
             }
-            self.begin(start, rate, ch);
+            self.begin(start, rate, ch, ff::speakers(&r.ch_layout));
             if self.stale() || !self.started {
                 return;
             }
@@ -239,8 +249,8 @@ impl Sound {
         if self.rs.is_none() || self.key != key {
             self.drain_resampler();
             let mix = MixOptions { center_db: -3.0 + self.s.settings.lock().center_boost_db, ..Default::default() };
-            let channels = self.w.as_ref().unwrap().sink.channels;
-            match Resampler::new(&r.ch_layout, ff::sample_fmt_from(r.format), rate, out_rate as i32, channels, mix) {
+            let sink = &self.w.as_ref().unwrap().sink;
+            match Resampler::for_speakers(&r.ch_layout, ff::sample_fmt_from(r.format), rate, out_rate as i32, sink.channels, sink.speakers, mix) {
                 Ok(x) => self.rs = Some(x),
                 Err(e) => {
                     log::warn!("cannot convert audio: {e}");
@@ -302,7 +312,7 @@ impl Sound {
         if self.s.aq.fill().packets == 0 && self.s.selection().video.is_some() {
             if !self.started {
                 let Some(t) = self.start_point(None) else { return };
-                self.begin(t, 48000, 2);
+                self.begin(t, 48000, 2, 0);
             }
             self.silence(0.05);
             self.next += 0.05;

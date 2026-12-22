@@ -359,7 +359,7 @@ impl Player {
         let cut = self.range.1.is_some_and(|e| now >= e);
         if !self.ended && (cut || c.finished()) {
             // A preloaded item is about to take over by itself.
-            if self.next.as_ref().is_some_and(|n| matches!(n.1.state(), State::Ready) && n.1.sink.lock().is_some()) && !cut {
+            if self.next.as_ref().is_some_and(|n| matches!(n.1.state(), State::Ready) && (n.1.waits.load(Acquire) || n.1.sink.lock().is_some())) && !cut {
                 return ev;
             }
             self.ended = true;

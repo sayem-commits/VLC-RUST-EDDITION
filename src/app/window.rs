@@ -81,40 +81,37 @@ impl App {
         !self.set.system_title_bar && !self.is_fullscreen() || self.mini.is_some()
     }
 
-    /// Lets the edges of a window without a system frame resize it.
+    /// Lets the edges of a window without a system frame resize it. They lie on top of everything, so
+    /// that what is under them is not clicked at the same time.
     pub fn window_edges(&mut self) {
         let ctx = self.ctx.clone();
         if !self.own_frame() || ctx.input(|i| i.viewport().maximized == Some(true)) {
             return;
         }
         let r = ctx.viewport_rect();
-        let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
-        if ctx.egui_is_using_pointer() {
-            return;
-        }
-        let (e, c) = (5.0, 14.0);
-        let near = |d: f32, m: f32| d < m;
-        let (l, t, rt, b) = (p.x - r.left(), p.y - r.top(), r.right() - p.x, r.bottom() - p.y);
-        use ResizeDirection as D;
-        let d = match () {
-            _ if near(l, e) && near(t, c) || near(l, c) && near(t, e) => D::NorthWest,
-            _ if near(rt, e) && near(t, c) || near(rt, c) && near(t, e) => D::NorthEast,
-            _ if near(l, e) && near(b, c) || near(l, c) && near(b, e) => D::SouthWest,
-            _ if near(rt, e) && near(b, c) || near(rt, c) && near(b, e) => D::SouthEast,
-            _ if near(l, e) => D::West,
-            _ if near(rt, e) => D::East,
-            _ if near(t, e) => D::North,
-            _ if near(b, e) => D::South,
-            _ => return,
-        };
-        ctx.set_cursor_icon(match d {
-            D::North | D::South => CursorIcon::ResizeVertical,
-            D::East | D::West => CursorIcon::ResizeHorizontal,
-            D::NorthWest | D::SouthEast => CursorIcon::ResizeNwSe,
-            _ => CursorIcon::ResizeNeSw,
-        });
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
+        // How wide the edges are, and how far the corners reach along them.
+        let (e, c) = (5.0, 16.0);
+        let sides = [r.with_max_x(r.left() + e), r.with_min_x(r.right() - e), r.with_max_y(r.top() + e), r.with_min_y(r.bottom() - e)];
+        for (i, side) in sides.into_iter().enumerate() {
+            let area = Area::new(Id::unique(("window edge", i))).order(Order::Foreground).fixed_pos(side.min).movable(false).constrain(false).fade_in(false);
+            let hit = area.show(&ctx, |ui| ui.allocate_rect(side, Sense::drag())).inner;
+            let Some(p) = hit.hover_pos().or(hit.interact_pointer_pos()) else { continue };
+            use ResizeDirection as D;
+            let (l, t, rt, b) = (p.x < r.left() + c, p.y < r.top() + c, p.x > r.right() - c, p.y > r.bottom() - c);
+            let (d, icon) = match i {
+                _ if l && t => (D::NorthWest, CursorIcon::ResizeNwSe),
+                _ if rt && b => (D::SouthEast, CursorIcon::ResizeNwSe),
+                _ if rt && t => (D::NorthEast, CursorIcon::ResizeNeSw),
+                _ if l && b => (D::SouthWest, CursorIcon::ResizeNeSw),
+                0 => (D::West, CursorIcon::ResizeHorizontal),
+                1 => (D::East, CursorIcon::ResizeHorizontal),
+                2 => (D::North, CursorIcon::ResizeVertical),
+                _ => (D::South, CursorIcon::ResizeVertical),
+            };
+            ctx.set_cursor_icon(icon);
+            if hit.drag_started_by(PointerButton::Primary) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
+            }
         }
     }
 

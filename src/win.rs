@@ -1,15 +1,98 @@
-//! What only Windows has: names of drives and reports of crashes.
+//! What only Windows has: sound, names of drives, reports of crashes, and what belongs to a window.
 
+mod media;
+pub mod sound;
+mod taskbar;
+
+use crate::app::playing::{Now, Presser};
 use crate::app::system::{Drive, DriveKind};
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use std::num::NonZeroIsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{EXCEPTION_STACK_OVERFLOW, HMODULE};
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SetErrorMode, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{SHARD_PATHW, SHAddToRecentDocs, SetCurrentProcessExplicitAppUserModelID};
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// Remembers the window, so that dialogs can be put on top of it.
+pub fn own_window(w: &impl HasWindowHandle) {
+    if let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
+        WINDOW.store(h.hwnd.get(), Ordering::Relaxed);
+    }
+}
+
+/// The window, as the owner of a dialog.
+pub struct Owner;
+impl HasWindowHandle for Owner {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let h = NonZeroIsize::new(WINDOW.load(Ordering::Relaxed)).ok_or(HandleError::Unavailable)?;
+        // The window lives as long as the program.
+        Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(h).into()) })
+    }
+}
+impl HasDisplayHandle for Owner {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Ok(DisplayHandle::windows())
+    }
+}
+
+/// The places outside of the window that show what plays and have buttons for it.
+pub struct Controls {
+    media: Option<std::sync::mpsc::Sender<media::News>>,
+    taskbar: Option<&'static taskbar::Taskbar>,
+}
+
+impl Controls {
+    /// Has to be called on the thread of the window, before it is shown.
+    pub fn new(press: Presser) -> Option<Controls> {
+        let w = WINDOW.load(Ordering::Relaxed);
+        if w == 0 {
+            return None;
+        }
+        let taskbar = taskbar::Taskbar::new(w, press.clone()).inspect_err(|e| log::warn!("no buttons in the taskbar: {e}")).ok();
+        Some(Controls { media: media::start(w, press), taskbar })
+    }
+    pub fn tell(&self, now: &Now, at: f64) {
+        if let Some(t) = self.taskbar {
+            t.tell(now);
+        }
+        if let Some(m) = &self.media {
+            let _ = m.send((now.clone(), at));
+        }
+    }
+}
+
+pub fn stay_awake(on: bool) {
+    unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+}
+
+/// Opens the folder of a file, with the file selected.
+pub fn show_in_folder(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    // The Explorer has its own rules for quotes.
+    std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn().map(drop)
+}
+
+pub fn remember_file(p: &std::path::Path) {
+    let p = HSTRING::from(p);
+    // Slow if the file is far away.
+    std::thread::spawn(move || unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(p.as_ptr().cast())) });
+}
+
+/// The user has just started this program, which gives it the right to bring a window to the front.
+/// Passes that right on to the player that is already open.
+pub fn let_others_come_to_front() {
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
 
 /// The drives that have something in them, named the way the Explorer does it.
 pub fn list_drives() -> Vec<Drive> {
@@ -55,6 +138,12 @@ pub fn list_drives() -> Vec<Drive> {
 pub fn prepare() {
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);
+        // The same name as in the shortcuts of the installer. Windows takes the title and the icon for
+        // its media controls from there, so without them it is better to have no name.
+        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        if dir.is_some_and(|d| d.join("unins000.exe").exists()) {
+            let _ = SetCurrentProcessExplicitAppUserModelID(w!("sayem-commits.VLCRustEdition"));
+        }
         SetUnhandledExceptionFilter(Some(fault));
     }
 }

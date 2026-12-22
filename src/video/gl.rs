@@ -1026,7 +1026,7 @@ impl Renderer {
                 };
                 self.bind(0, tex);
                 let [x, mut y, w, h] = i.rect;
-                if i.dialogue {
+                if i.floor.is_some() {
                     y -= lift.round();
                 }
                 let (aw, ah) = (area[2] as f32, area[3] as f32);

@@ -2,7 +2,7 @@
 
 use crate::audio::dsp::{DspParams, EqCoefs, db_to_lin};
 use crate::audio::{Output, Request, Sink};
-use crate::settings::{AudioFx, RatePolicy, Settings};
+use crate::settings::{AudioFx, Settings};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -16,6 +16,8 @@ struct St {
     req: Option<Request>,
     settings: Arc<Settings>,
     speed: f64,
+    /// What the user has been told about the device already.
+    told: Option<String>,
 }
 
 /// VLC's volume curve: loudness follows the cube of the slider.
@@ -39,7 +41,7 @@ pub fn dsp_params(s: &Settings, rate: u32) -> DspParams {
 
 impl Route {
     pub fn new(settings: Arc<Settings>) -> Arc<Route> {
-        Arc::new(Route { out: Output::new(), st: Mutex::new(St { sink: None, req: None, settings, speed: 1.0 }) })
+        Arc::new(Route { out: Output::new(), st: Mutex::new(St { sink: None, req: None, settings, speed: 1.0, told: None }) })
     }
 
     fn apply(st: &St) {
@@ -53,7 +55,7 @@ impl Route {
     pub fn set_settings(&self, s: Arc<Settings>) -> bool {
         let mut st = self.st.lock();
         let (a, b) = (&st.settings, &s);
-        let reopen = a.audio_device != b.audio_device || a.audio_rate != b.audio_rate || a.audio_channels != b.audio_channels;
+        let reopen = a.audio_device != b.audio_device || a.audio_exclusive != b.audio_exclusive || a.audio_channels != b.audio_channels;
         let remix = a.center_boost_db != b.center_boost_db || a.replay_gain != b.replay_gain || a.replay_gain_preamp != b.replay_gain_preamp;
         st.settings = s;
         if reopen {
@@ -70,33 +72,50 @@ impl Route {
     pub fn sink(&self) -> Option<Arc<Sink>> {
         self.st.lock().sink.clone()
     }
-    /// A sink fit for this source. The device stays open between files whenever possible.
-    /// `None` if `ok` no longer holds: a stopped session must not change the device.
-    pub fn acquire(&self, rate: i32, channels: usize, ok: impl FnOnce() -> bool) -> Option<Arc<Sink>> {
-        let mut st = self.st.lock();
-        if !ok() {
-            return None;
-        }
+    /// What to ask of the device for this source, and whether it can stay open the way it is.
+    fn plan(st: &St, rate: i32, channels: usize, speakers: u32) -> (Request, bool) {
         let s = &st.settings;
         let req = Request {
             device: s.audio_device.clone(),
             source_rate: rate.max(8000) as u32,
             source_channels: channels,
-            rate: 0,
-            match_source: s.audio_rate == RatePolicy::Source,
+            source_speakers: speakers,
+            exclusive: s.audio_exclusive,
             channels: s.audio_channels as usize,
         };
-        if let (Some(k), Some(old)) = (&st.sink, &st.req) {
-            let same = old.device == req.device && old.channels == req.channels && old.match_source == req.match_source;
-            if same && !k.is_dead() && (!req.match_source || old.source_rate == req.source_rate) {
-                return Some(k.clone());
+        let fits = match (&st.sink, &st.req) {
+            (Some(k), Some(old)) => {
+                // On its own a device runs the way the source is, so another source may need another start.
+                let same = *old == req || (!req.exclusive && !old.exclusive && old.device == req.device && old.channels == req.channels);
+                // Without sound there is always hope that the device has come back.
+                same && !k.is_dead() && k.audible
             }
+            _ => false,
+        };
+        (req, fits)
+    }
+    pub fn fits(&self, rate: i32, channels: usize, speakers: u32) -> bool {
+        Self::plan(&self.st.lock(), rate, channels, speakers).1
+    }
+    /// A sink fit for this source, and what the user should know about it. The device stays open
+    /// between files whenever possible.
+    /// `None` if `ok` no longer holds: a stopped session must not change the device.
+    pub fn acquire(&self, rate: i32, channels: usize, speakers: u32, ok: impl FnOnce() -> bool) -> Option<(Arc<Sink>, Option<String>)> {
+        let mut st = self.st.lock();
+        if !ok() {
+            return None;
+        }
+        let (req, fits) = Self::plan(&st, rate, channels, speakers);
+        if fits {
+            return st.sink.clone().map(|k| (k, None));
         }
         let k = self.out.open(req.clone());
+        let news = k.note.clone().filter(|n| st.told.as_ref() != Some(n));
+        st.told = k.note.clone();
         st.sink = Some(k.clone());
         st.req = Some(req);
         Self::apply(&st);
-        Some(k)
+        Some((k, news))
     }
     /// Forgets a device that stopped working.
     pub fn invalidate(&self) {

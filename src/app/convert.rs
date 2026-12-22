@@ -93,6 +93,11 @@ pub struct ConvertState {
 }
 
 impl ConvertState {
+    /// How far the running conversion is, in steps of a hundredth.
+    pub fn progress(&self) -> Option<f32> {
+        let j = self.jobs.iter().find(|j| *j.status.lock() == Status::Running)?;
+        j.progress.share().map(|s| (s * 100.0).round() / 100.0)
+    }
     pub fn new(s: &Settings) -> ConvertState {
         ConvertState {
             files: vec![],

@@ -627,12 +627,12 @@ mod tests {
         assert_eq!((a[0].title.as_str(), a[0].url.as_str()), ("T & U", "http://s/1"));
         let c = parse("PERFORMER \"P\"\nTITLE \"Al\"\nFILE \"d.flac\" WAVE\n TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 00 03:10:00\n  INDEX 01 03:12:37\n", "cue", "/m").unwrap();
         assert_eq!((c[0].end.unwrap() * 1000.0).round(), 192493.0);
-        assert_eq!((c[1].title.as_str(), c[1].artist.as_str(), c[1].url.as_str()), ("Two", "P", "/m/d.flac"));
+        assert_eq!((c[1].title.as_str(), c[1].artist.as_str(), c[1].url.as_str()), ("Two", "P", file(&["/m", "d.flac"]).as_str()));
     }
 
     #[test]
     fn xspf_round_trip() {
-        let mut e = Entry::new("/tmp/a & b.mp4");
+        let mut e = Entry::new(if cfg!(windows) { r"C:\tmp\a & b.mp4" } else { "/tmp/a & b.mp4" });
         e.title = "A <b> & \"c\"".into();
         e.artist = "আর্টিস্ট".into();
         e.duration = Some(61.5);

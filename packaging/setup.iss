@@ -39,14 +39,17 @@ Name: "associate"; Description: "Offer it for videos and music (choose it under 
 Source: "..\dist\vlc-rust\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{group}\{#Name}"; Filename: "{app}\vlc-rust.exe"
-Name: "{autodesktop}\{#Name}"; Filename: "{app}\vlc-rust.exe"; Tasks: desktopicon
+Name: "{group}\{#Name}"; Filename: "{app}\vlc-rust.exe"; AppUserModelID: "sayem-commits.VLCRustEdition"
+Name: "{autodesktop}\{#Name}"; Filename: "{app}\vlc-rust.exe"; AppUserModelID: "sayem-commits.VLCRustEdition"; Tasks: desktopicon
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\VLCRust.Media"; ValueType: string; ValueData: "Media file"; Flags: uninsdeletekey; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\VLCRust.Media\DefaultIcon"; ValueType: string; ValueData: "{app}\vlc-rust.exe,0"; Tasks: associate
+; More than 15 files at a time.
+Root: HKA; Subkey: "Software\Classes\VLCRust.Media\shell\open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\VLCRust.Media\shell\open\command"; ValueType: string; ValueData: """{app}\vlc-rust.exe"" ""%1"""; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\VLCRust.Media\shell\enqueue"; ValueType: string; ValueData: "Add to the queue"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\VLCRust.Media\shell\enqueue"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: associate
 Root: HKA; Subkey: "Software\Classes\VLCRust.Media\shell\enqueue\command"; ValueType: string; ValueData: """{app}\vlc-rust.exe"" --enqueue ""%1"""; Tasks: associate
 Root: HKA; Subkey: "Software\VLC Rust Edition\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#Name}"; Flags: uninsdeletekey; Tasks: associate
 Root: HKA; Subkey: "Software\VLC Rust Edition\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Plays videos and music"; Tasks: associate

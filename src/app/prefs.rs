@@ -3,7 +3,7 @@
 use super::actions::{Action, keys_of, pretty, write};
 use super::dialogs::{Dialog, Yes, keycap, rank};
 use super::home::page_title;
-use super::panels::{percent, volume_db};
+use super::panels::percent;
 use super::theme::{pal, text};
 use super::widgets::*;
 use super::{App, Pick, icons};
@@ -318,7 +318,7 @@ impl App {
 
     fn audio(&mut self, ui: &mut Ui, r: &mut Rows) {
         self.list_devices();
-        let devices = self.devices.lock().clone().unwrap_or_default();
+        let devices = self.devices.lock().clone().unwrap_or_default().1;
         let mut panel = false;
         let s = &mut self.set;
         Self::group(ui, r, "Output", |ui, r| {
@@ -338,14 +338,14 @@ impl App {
                     }
                 });
             });
-            r.choice(ui, "Sample rate", "Matching the source plays it without any conversion, if the device can", &mut s.audio_rate, RatePolicy::ALL, RatePolicy::label);
+            r.toggle(ui, "Exclusive mode", "Gives the device the sound bit for bit, at the rate of the source. Other programs are silent meanwhile", &mut s.audio_exclusive);
             r.row(ui, "Speakers", "", |ui| {
                 segmented(ui, &mut s.audio_channels, &[(0, "Automatic"), (2, "Stereo"), (6, "5.1"), (8, "7.1")]);
             });
             r.slide(ui, "Louder speech in films", "Raises the centre when surround sound is folded down to stereo", Slide::new(0.0..=9.0, 0.0).step(0.5), &mut s.center_boost_db, |v| format!("+{v} dB"));
         });
         Self::group(ui, r, "Volume", |ui, r| {
-            r.slide(ui, "Loudest volume", "Above 100 % a limiter keeps peaks from cracking", Slide::new(1.0..=2.0, 1.25).from(1.0).step(0.05), &mut s.max_volume, |v| format!("{:.0} % ({})", v * 100.0, volume_db(v)));
+            r.slide(ui, "Loudest volume", "Above 100 % a limiter keeps peaks from cracking", Slide::new(1.0..=2.0, 1.25).from(1.0).step(0.05), &mut s.max_volume, percent);
             s.volume = s.volume.min(s.max_volume);
             r.slide(ui, "Step of the volume keys", "", Slide::new(0.01..=0.2, 0.05).step(0.01), &mut s.volume_step, percent);
             r.choice(ui, "ReplayGain", "Plays all songs or albums equally loud, if their tags say how", &mut s.replay_gain, ReplayGain::ALL, ReplayGain::label);

@@ -26,6 +26,58 @@ fn convert(rate_in: i32, rate_out: i32, x: &[f64]) -> Vec<f64> {
     out.chunks(2).map(|f| f[0] as f64).collect()
 }
 
+/// Sends frames through whose channels hold the speaker's number and the time, as whole samples.
+fn speakers(from: u64, to: u32) -> Vec<Vec<i32>> {
+    let fmt = sys::AVSampleFormat::AV_SAMPLE_FMT_S16;
+    let mut f = Frame::new();
+    let raw = f.raw_mut();
+    (raw.nb_samples, raw.format, raw.sample_rate) = (1000, fmt as i32, 48000);
+    let of: Vec<i32> = (0..18).filter(|b| from >> b & 1 == 1).collect();
+    let value = |speaker: i32, t: usize| -32768 + speaker * 1500 + t as i32;
+    unsafe {
+        assert!(sys::av_channel_layout_from_mask(&mut raw.ch_layout, from) >= 0);
+        assert!(sys::av_frame_get_buffer(f.as_ptr(), 0) >= 0);
+        let d = std::slice::from_raw_parts_mut(f.raw().data[0] as *mut i16, 1000 * of.len());
+        for (t, x) in d.chunks_mut(of.len()).enumerate() {
+            x.iter_mut().zip(&of).for_each(|(x, s)| *x = value(*s, t) as i16);
+        }
+    }
+    let n = to.count_ones() as usize;
+    let mut r = Resampler::for_speakers(&f.raw().ch_layout, fmt, 48000, 48000, n, to, MixOptions::default()).unwrap();
+    let mut out = vec![];
+    r.convert(Some(&f), &mut out).unwrap();
+    // For each channel the speakers it was made of; 99 for silence, -1 for a mixture.
+    (0..n)
+        .map(|c| {
+            let x: Vec<i32> = out.chunks(n).map(|f| { let v = f[c] * 32768.0; if v.fract() == 0.0 { v as i32 } else { i32::MAX } }).collect();
+            assert_eq!(x.len(), 1000);
+            let mut found: Vec<i32> = of.iter().copied().filter(|s| x.iter().enumerate().all(|(t, x)| *x == value(*s, t))).collect();
+            if found.is_empty() {
+                found.push(if x.iter().all(|x| *x == 0) { 99 } else { -1 });
+            }
+            found
+        })
+        .collect()
+}
+
+/// Channels that only have to be sent to the right place keep every bit.
+#[test]
+fn each_channel_finds_its_speaker() {
+    let one = |v: &[i32]| v.iter().map(|x| vec![*x]).collect::<Vec<_>>();
+    assert_eq!(speakers(0x3, 0x3), one(&[0, 1]));
+    assert_eq!(speakers(0x63F, 0x63F), one(&[0, 1, 2, 3, 4, 5, 9, 10]));
+    // A single voice comes from both sides as loud as it is.
+    assert_eq!(speakers(0x4, 0x3), one(&[2, 2]));
+    assert_eq!(speakers(0x4, 0x3F), one(&[99, 99, 2, 99, 99, 99]));
+    // "Side" and "back" are two names for the same boxes if there are only six.
+    assert_eq!(speakers(0x60F, 0x3F), one(&[0, 1, 2, 3, 9, 10]));
+    assert_eq!(speakers(0x3F, 0x60F), one(&[0, 1, 2, 3, 4, 5]));
+    // Speakers the source says nothing for stay silent.
+    assert_eq!(speakers(0x3, 0x63F), one(&[0, 1, 99, 99, 99, 99, 99, 99]));
+    assert_eq!(speakers(0x60F, 0x63F), one(&[0, 1, 2, 3, 99, 99, 9, 10]));
+    assert_eq!(speakers(0x3F, 0x3), one(&[-1, -1]));
+}
+
 fn sine(f: f64, rate: f64, n: usize, a: f64) -> Vec<f64> {
     (0..n).map(|i| a * (std::f64::consts::TAU * f * i as f64 / rate).sin()).collect()
 }

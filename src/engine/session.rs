@@ -105,6 +105,8 @@ pub struct Session {
     /// Session this one follows without a gap; it takes over the sound once that one is done.
     pub(super) after: Mutex<Option<Arc<Session>>>,
     pub(super) chained: AtomicBool,
+    /// Ready to follow, but the device has to be opened anew once the item before has been heard.
+    pub(super) waits: AtomicBool,
     pub(super) hungry_since: Mutex<Option<Instant>>,
     pub(super) recording: Mutex<Option<PathBuf>>,
     pub(super) notices: Mutex<Vec<String>>,
@@ -153,6 +155,7 @@ impl Session {
             waker,
             sink: Mutex::new(None),
             chained: AtomicBool::new(after.is_some()),
+            waits: AtomicBool::new(false),
             after: Mutex::new(after),
             hungry_since: Mutex::new(None),
             recording: Mutex::new(None),

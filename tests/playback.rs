@@ -108,6 +108,26 @@ fn tracks_follow_each_other_without_a_gap() {
     assert_eq!(runs[0].1, 143999);
 }
 
+/// A device of our own runs at the rate of each file. The end of the first one must still be heard.
+#[test]
+fn another_rate_starts_the_device_anew() {
+    let a = make("rate1.flac", &Spec { video: None, audio: Some("flac"), secs: 1.5, ..Default::default() });
+    let b = make("rate2.flac", &Spec { video: None, audio: Some("flac"), secs: 1.0, rate: 44100, ..Default::default() });
+    let mut r = Rig::with("rate-%", Settings { audio_exclusive: true, ..Default::default() });
+    r.open(&a);
+    assert!(r.run(2.0, |r| r.p.is_ready()));
+    r.p.preload(7, source(&b));
+    assert!(r.run(6.0, |r| r.ended()), "{:?}", r.events);
+    let adv = r.events.iter().position(|e| *e == Event::Advanced(7)).expect("no hand-over");
+    assert!(r.events[..adv].iter().all(|e| *e != Event::Ended));
+    for (rate, last) in [(48000, 71999), (44100, 44099)] {
+        r.wav = dir().join(format!("rate-{rate}.wav"));
+        let runs = runs(&r.sound(2));
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].0 < rate / 50 && runs[0].1 == last, "at {rate}: {runs:?}");
+    }
+}
+
 #[test]
 fn speed_changes_keep_picture_and_sound_together() {
     let f = make("speed.mkv", &Spec { secs: 6.0, ..Default::default() });

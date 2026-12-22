@@ -41,7 +41,6 @@ choices!(DeinterlaceMode {
     Ivtc = "Film (inverse telecine)",
 });
 choices!(ReplayGain { #[default] Off = "Off", Track = "Track", Album = "Album" });
-choices!(RatePolicy { #[default] Device = "Same as the device", Source = "Match the source" });
 choices!(SubBackground { #[default] Outline = "Outline", Box = "Box", Shadow = "Shadow only" });
 choices!(Visualizer { Off = "Off", #[default] Spectrum = "Spectrum", Scope = "Oscilloscope", Vu = "VU meter", Radial = "Radial", Aurora = "Aurora" });
 
@@ -107,7 +106,7 @@ pub struct Settings {
     pub max_volume: f32,
     pub volume_step: f32,
     pub audio_device: Option<String>,
-    pub audio_rate: RatePolicy,
+    pub audio_exclusive: bool,
     pub audio_channels: u8,
     pub audio_languages: String,
     pub keep_pitch: bool,
@@ -195,7 +194,7 @@ impl Default for Settings {
             max_volume: 1.25,
             volume_step: 0.05,
             audio_device: None,
-            audio_rate: RatePolicy::default(),
+            audio_exclusive: false,
             audio_channels: 0,
             audio_languages: String::new(),
             keep_pitch: true,

@@ -10,6 +10,7 @@ pub mod icons;
 mod panels;
 mod picture;
 mod player;
+pub mod playing;
 mod prefs;
 mod root;
 pub mod system;
@@ -29,6 +30,7 @@ use eframe::glow;
 use egui::{Context, Key, Vec2, ViewportCommand, vec2};
 use history::{History, Played};
 use picture::Screen;
+use playing::Press;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -174,6 +176,7 @@ pub struct App {
     overlay: Overlay,
     thumbs: thumbs::Thumbs,
     cover: Option<egui::TextureHandle>,
+    cover_file: Option<Arc<Vec<u8>>>,
     blurred: Option<egui::TextureHandle>,
     visual: visual::Visual,
 
@@ -191,7 +194,8 @@ pub struct App {
 
     picks: (Sender<(Pick, Vec<PathBuf>)>, Receiver<(Pick, Vec<PathBuf>)>),
     browser: files::Browser,
-    pub devices: Arc<parking_lot::Mutex<Option<Vec<audio::DeviceInfo>>>>,
+    /// The sound devices, and when they were looked up.
+    pub devices: Arc<parking_lot::Mutex<Option<(u64, Vec<audio::DeviceInfo>)>>>,
     home: home::HomeState,
     pub convert: convert::ConvertState,
     prefs: prefs::PrefsState,
@@ -204,8 +208,11 @@ pub struct App {
     remote: Option<crate::remote::Server>,
     remote_for: Option<(u16, String)>,
     remote_since: Instant,
+    pub teller: playing::Teller,
     /// Files given to later starts of the program.
-    pub others: Option<Receiver<Vec<String>>>,
+    pub others: Option<Receiver<crate::instance::Given>>,
+    /// The files that starts of the program shortly after each other were given.
+    given: Option<(Instant, Vec<String>)>,
     /// Subtitles named on the command line, for the first video.
     pub first_subtitles: Option<String>,
     /// The settings before and after the options of the command line were applied.
@@ -283,6 +290,7 @@ impl App {
             overlay: Overlay::new(move || c.request_repaint()),
             thumbs: thumbs::Thumbs::new(ctx),
             cover: None,
+            cover_file: None,
             blurred: None,
             visual: visual::Visual::default(),
             osd: None,
@@ -308,7 +316,9 @@ impl App {
             remote: None,
             remote_for: None,
             remote_since: Instant::now(),
+            teller: playing::Teller::default(),
             others: None,
+            given: None,
             first_subtitles: None,
             options: None,
             set,
@@ -383,6 +393,35 @@ impl App {
         self.play(first);
     }
 
+    /// Opens what this or another start of the program was given. The Explorer starts it once for
+    /// every file that was chosen, so files that come shortly after each other form one queue.
+    pub fn open_given(&mut self, at: Instant, files: &[String]) {
+        if files.is_empty() {
+            return;
+        }
+        let media = files.iter().all(|u| path_from_url(u).is_some_and(|p| is_media(&p)));
+        let before = self.given.take().filter(|(t, _)| media && at.saturating_duration_since(*t) < Duration::from_millis(1200) && self.player.is_open());
+        let Some((_, mut all)) = before else {
+            self.open(files);
+            self.given = media.then(|| (at, files.to_vec()));
+            return;
+        };
+        all.extend(files.iter().filter(|f| !all.contains(f)).cloned().collect::<Vec<_>>());
+        let mut new = collect(&all);
+        new.sort_by(|a, b| crate::playlist::natural(&a.url, &b.url));
+        // What plays already goes on.
+        if let Some(c) = self.list.current_entry().cloned()
+            && let Some(e) = new.iter_mut().find(|e| e.url == c.url)
+        {
+            let id = c.id;
+            *e = c;
+            self.list.clear();
+            self.list.add(new, None);
+            self.list.current = Some(id);
+        }
+        self.given = Some((at, all));
+    }
+
     pub fn enqueue(&mut self, inputs: &[String]) {
         let new = collect(inputs);
         let n = new.len();
@@ -444,6 +483,7 @@ impl App {
         self.sub_delay = [0.0; 2];
         self.sync_marks = [None; 2];
         self.cover = None;
+        self.cover_file = None;
         self.blurred = None;
         self.seeking = None;
         self.resume_offer = None;
@@ -522,12 +562,12 @@ impl App {
             self.thumbs.set_media(&url, vec![], d);
         }
         if let Some(c) = &info.cover {
-            self.set_cover(&c.clone());
+            self.set_cover(c.clone());
         } else if !info.has_video()
             && let Some(p) = self.list.current_entry().and_then(Entry::path)
             && let Some(c) = home::folder_cover(&p)
         {
-            self.set_cover(&c);
+            self.set_cover(Arc::new(c));
         }
         if info.has_video() {
             self.fit_window(1.0, false);
@@ -542,13 +582,19 @@ impl App {
             let text = format!("Stopped at {} last time", widgets::clock(t));
             self.toasts.push(Toast { text, bad: false, until: Instant::now() + Duration::from_secs(10), offer: Some(("Continue", Offer::Resume(t))) });
         }
+        if self.set.keep_history
+            && let Some(p) = self.list.current_entry().and_then(Entry::path)
+        {
+            system::remember_file(&p);
+        }
         self.remember();
     }
 
-    fn set_cover(&mut self, data: &[u8]) {
-        let Some(s) = crate::ff::decode_image(data).ok().and_then(|f| crate::still::shrink(&mut Default::default(), &f, 1.0, 0, 640)) else { return };
+    fn set_cover(&mut self, data: Arc<Vec<u8>>) {
+        let Some(s) = crate::ff::decode_image(&data).ok().and_then(|f| crate::still::shrink(&mut Default::default(), &f, 1.0, 0, 640)) else { return };
         let load = |n: &str, s: &crate::still::Still| self.ctx.load_texture(n, egui::ColorImage::from_rgba_unmultiplied([s.w as usize, s.h as usize], &s.rgba), egui::TextureOptions::LINEAR);
         self.cover = Some(load("cover", &s));
+        self.cover_file = Some(data);
         self.blurred = Some(load("blurred", &visual::blur(&s)));
     }
 
@@ -654,6 +700,7 @@ impl App {
             // Often enough to notice the end and the start of the next item.
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        self.talk_to_system();
         self.toasts.retain(|t| t.until > Instant::now());
         if let Some(t) = self.toasts.iter().map(|t| t.until).min() {
             ctx.request_repaint_after(t - Instant::now());
@@ -775,6 +822,16 @@ impl App {
                             self.act(a);
                         }
                         continue;
+                    }
+                    let media = match key {
+                        Key::MediaPlayPause => Some(Press::Toggle),
+                        Key::MediaStop => Some(Press::Stop),
+                        Key::MediaTrackNext => Some(Press::Next),
+                        Key::MediaTrackPrevious => Some(Press::Previous),
+                        _ => None,
+                    };
+                    if let Some(m) = media.filter(|_| !repeat) {
+                        self.press(m, true);
                     }
                     // Digits jump to tenths of the media.
                     if modifiers.is_none()
@@ -1197,7 +1254,7 @@ impl App {
             }
             AudioDevice => {
                 self.list_devices();
-                let d = self.devices.lock().clone().unwrap_or_default();
+                let d = self.devices.lock().clone().unwrap_or_default().1;
                 if !d.is_empty() {
                     let ids: Vec<Option<String>> = std::iter::once(None).chain(d.iter().map(|x| Some(x.id.clone()))).collect();
                     let i = (ids.iter().position(|x| *x == s.audio_device).unwrap_or(0) + 1) % ids.len();
@@ -1374,16 +1431,20 @@ impl App {
         self.osd(icons::TIMER, format!("Sound delay {:+.0} ms", d * 1000.0));
     }
 
-    /// Looks for sound devices in the background, once.
+    /// Looks for sound devices in the background, again only if one has come or gone.
     pub fn list_devices(&self) {
-        let d = self.devices.clone();
-        if d.lock().is_some() || self.offline {
+        let now = audio::DEVICE_CHANGES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut d = self.devices.lock();
+        if self.offline || d.as_ref().is_some_and(|d| d.0 == now) {
             return;
         }
-        *d.lock() = Some(vec![]);
-        let ctx = self.ctx.clone();
+        *d = Some((now, d.take().map(|d| d.1).unwrap_or_default()));
+        let (d, ctx) = (self.devices.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            *d.lock() = Some(audio::devices());
+            let v = audio::devices();
+            if let Some(d) = &mut *d.lock() {
+                d.1 = v;
+            }
             ctx.request_repaint();
         });
     }

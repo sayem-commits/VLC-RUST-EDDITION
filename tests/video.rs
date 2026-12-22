@@ -333,7 +333,7 @@ fn subtitles_lie_exactly_over_the_picture() {
     let mut r = Renderer::new(s.gl.clone()).unwrap();
     r.upload(&rgb_frame(64, 48, |_, _| [100, 100, 100])).unwrap();
     let rgba: Vec<u8> = (0..10 * 6).flat_map(|i| if i % 3 == 0 { [255, 0, 0, 255] } else if i % 3 == 1 { [0, 60, 0, 128] } else { [0; 4] }).collect();
-    let img = Image { key: 1, rect: [20.0, 30.0, 10.0, 6.0], size: (10, 6), rgba: std::sync::Arc::new(rgba), opacity: 1.0, dialogue: true };
+    let img = Image { key: 1, rect: [20.0, 30.0, 10.0, 6.0], size: (10, 6), rgba: std::sync::Arc::new(rgba), opacity: 1.0, floor: Some(36.0) };
     draw(&s, &mut r, &fill(&s), &Quality::default());
     r.draw_images([0, 0, 64, 48], &[img.clone()], 0.0);
     for i in 0..60 {

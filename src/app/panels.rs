@@ -3,7 +3,7 @@
 use super::theme::{pal, text};
 use super::widgets::*;
 use super::{Action, App, Panel, Pick, icons};
-use crate::audio::dsp::{BANDS, CompressorParams, EQ_FREQS, EqCoefs, ReverbParams, StereoMode, lin_to_db};
+use crate::audio::dsp::{BANDS, CompressorParams, EQ_FREQS, EqCoefs, ReverbParams, StereoMode};
 use crate::engine::Kind;
 use crate::engine::info::{MediaInfo, codec_label};
 use crate::playlist::SortBy;
@@ -784,7 +784,7 @@ impl App {
         }
         for (h, rows) in describe(&i, self.current_url().as_deref().unwrap_or("")) {
             head(ui, &h, |_| {});
-            Grid::new(&h).num_columns(2).spacing([14.0, 5.0]).min_col_width(84.0).show(ui, |ui| {
+            Grid::new(&h).num_columns(2).spacing([14.0, 9.0]).min_col_width(84.0).min_row_height(16.0).show(ui, |ui| {
                 for (a, b) in rows {
                     ui.with_layout(Layout::top_down(Align::Min), |ui| ui.label(text(a, 12.5, 450.0).color(p.faint)));
                     let r = ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add(Label::new(text(&b, 12.5, 480.0).color(p.text)).wrap().sense(Sense::click()))).inner;
@@ -948,9 +948,4 @@ pub fn describe(i: &MediaInfo, url: &str) -> Vec<(String, Rows)> {
         out.push((format!("{name} {}", count[n]), r));
     }
     out
-}
-
-/// Volume in decibels, for the settings page.
-pub fn volume_db(v: f32) -> String {
-    if v <= 0.0 { "silent".into() } else { format!("{:+.1} dB", lin_to_db(crate::engine::route::volume_gain(v)).max(-99.0)) }
 }

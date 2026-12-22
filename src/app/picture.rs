@@ -210,9 +210,9 @@ impl App {
             }
             _ => Arc::default(),
         };
-        // Below a wide picture there may be room enough already.
-        let bottom = (place.rect[1] + place.rect[3]).min(size.y);
-        let lift = (covered * ppp - (size.y - bottom)).max(0.0);
+        // Up as far as needed: below a wide picture there may be room enough already.
+        let lowest = images.iter().filter_map(|i| i.floor).fold(0.0, f32::max);
+        let lift = if covered > 0.0 { (lowest - (size.y - covered * ppp)).max(0.0) } else { 0.0 };
         let job = Job { quality, time: ui.input(|i| i.time) as f32, images, logo: self.logo(place.rect).filter(|_| subs), lift, place };
         let job = Arc::new(job);
         let callback = |over: bool| {
@@ -254,7 +254,7 @@ impl App {
         use std::hash::{Hash, Hasher};
         let mut k = std::hash::DefaultHasher::new();
         p.hash(&mut k);
-        Some(Image { key: k.finish(), rect: [pic[0] + pic[2] - w - m, pic[1] + m, w, h], size: (s.w, s.h), rgba: Arc::new(s.rgba.clone()), opacity: self.set.video_fx.logo_opacity, dialogue: false })
+        Some(Image { key: k.finish(), rect: [pic[0] + pic[2] - w - m, pic[1] + m, w, h], size: (s.w, s.h), rgba: Arc::new(s.rgba.clone()), opacity: self.set.video_fx.logo_opacity, floor: None })
     }
 
     pub fn font_families(&self) -> Arc<Vec<String>> {

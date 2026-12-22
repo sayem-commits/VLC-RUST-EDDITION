@@ -26,8 +26,9 @@ pub struct Image {
     /// Premultiplied RGBA.
     pub rgba: Arc<Vec<u8>>,
     pub opacity: f32,
-    /// Ordinary dialogue at the bottom, which may be moved out of the way of the controls.
-    pub dialogue: bool,
+    /// Set for ordinary dialogue at the bottom, which may be moved out of the way of the controls:
+    /// where its last line ends, whichever letters are in it.
+    pub floor: Option<f32>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -263,7 +264,7 @@ impl Renderer {
                 d
             }
         };
-        out.push(Image { key: d.key, rect: [x, y, w, h], size: d.size, rgba: d.rgba, opacity: 1.0, dialogue: !src.top && y > view.area.1 as f32 * 0.6 });
+        out.push(Image { key: d.key, rect: [x, y, w, h], size: d.size, rgba: d.rgba, opacity: 1.0, floor: (!src.top && y > view.area.1 as f32 * 0.6).then_some(y + h) });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -338,7 +339,7 @@ impl Renderer {
         };
 
         // The point the text hangs from.
-        let mut dialogue = false;
+        let mut floor = None;
         let anchor = if let Some((x, y)) = line.pos {
             (u.origin.0 + x * u.pos.0, u.origin.1 + y * u.pos.1)
         } else {
@@ -349,7 +350,7 @@ impl Renderer {
                 let shift = at * 1000.0 / delay * u.pos.0;
                 let ltr = effect.get(2).is_some_and(|d| d.trim() == "1");
                 let x = if ltr { px - bw + shift } else { px + pw - shift };
-                self.emit(out, e, src.top, block, &line, u, (x + bw * h as f32 / 2.0, y), (bw, bh), h, v, view, boxed, false);
+                self.emit(out, e, src.top, block, &line, u, (x + bw * h as f32 / 2.0, y), (bw, bh), h, v, view, boxed, None);
                 return;
             }
             if f.effect.to_ascii_lowercase().starts_with("scroll") && effect.len() >= 4 {
@@ -358,7 +359,7 @@ impl Renderer {
                 let shift = at * 1000.0 / n(3).max(1.0);
                 let up = f.effect.to_ascii_lowercase().contains("up");
                 let y = if up { py + (b - shift) * u.pos.1 } else { py + (a + shift) * u.pos.1 - bh };
-                self.emit(out, e, src.top, block, &line, u, (x, y + bh * (2 - v) as f32 / 2.0), (bw, bh), h, v, view, boxed, false);
+                self.emit(out, e, src.top, block, &line, u, (x, y + bh * (2 - v) as f32 / 2.0), (bw, bh), h, v, view, boxed, None);
                 return;
             }
             // Keep clear of other lines on the same layer.
@@ -380,16 +381,16 @@ impl Renderer {
                 }
                 self.placed.push(Placed { event: ptr, layer: f.layer, rect: r });
             }
-            dialogue = v == 0;
+            floor = (v == 0).then_some(y);
             // Whole pixels keep still text sharp.
             (x.round(), y.round())
         };
-        self.emit(out, e, src.top, block, &line, u, anchor, (bw, bh), h, v, view, boxed, dialogue);
+        self.emit(out, e, src.top, block, &line, u, anchor, (bw, bh), h, v, view, boxed, floor);
     }
 
     /// Draws the event unless it is cached, and adds it to `out`.
     #[allow(clippy::too_many_arguments)]
-    fn emit(&mut self, out: &mut Vec<Image>, e: &Arc<Event>, top: bool, block: Option<Block>, line: &Line, u: Units, anchor: (f32, f32), size: (f32, f32), h: u8, v: u8, view: &View, boxed: Option<f32>, dialogue: bool) {
+    fn emit(&mut self, out: &mut Vec<Image>, e: &Arc<Event>, top: bool, block: Option<Block>, line: &Line, u: Units, anchor: (f32, f32), size: (f32, f32), h: u8, v: u8, view: &View, boxed: Option<f32>, floor: Option<f32>) {
         let animated = line.animated || (line.moving && line.clip.is_some());
         let slot = self.cache.iter().position(|c| Arc::ptr_eq(&c.event, e) && c.top == top);
         let drawn = match block {
@@ -411,7 +412,7 @@ impl Renderer {
         };
         if let Some(d) = drawn {
             let rect = [anchor.0 + d.at.0, anchor.1 + d.at.1, d.size.0 as f32, d.size.1 as f32];
-            out.push(Image { key: d.key, rect, size: d.size, rgba: d.rgba, opacity: line.opacity, dialogue });
+            out.push(Image { key: d.key, rect, size: d.size, rgba: d.rgba, opacity: line.opacity, floor });
         }
     }
 

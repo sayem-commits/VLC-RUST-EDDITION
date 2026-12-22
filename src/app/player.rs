@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const SPEEDS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
 
 impl App {
-    fn music(&self) -> bool {
+    pub(super) fn music(&self) -> bool {
         self.info.as_ref().is_some_and(|i| !i.has_video())
     }
 
@@ -63,7 +63,7 @@ impl App {
                     shade(p, Rect::from_min_max(area.min, pos2(area.right(), area.top() + BAR + 34.0)), k(150), Color32::TRANSPARENT);
                 }
             };
-            self.show_picture(ui, area, if self.set.subs_lift { t * bars } else { 0.0 }, true, shade_both);
+            self.show_picture(ui, area, if self.set.subs_lift { t * (bars + 10.0) } else { 0.0 }, true, shade_both);
             self.marquee(ui, area);
         }
         self.surface(ui, area);
@@ -754,7 +754,7 @@ impl App {
         if ui.add(item("", "System default").on(self.set.audio_device.is_none())).clicked() {
             self.set.audio_device = None;
         }
-        for d in self.devices.lock().iter().flatten() {
+        for d in self.devices.lock().iter().flat_map(|d| &d.1) {
             if ui.add(item("", &d.name).on(self.set.audio_device.as_ref() == Some(&d.id))).clicked() {
                 self.set.audio_device = Some(d.id.clone());
             }
@@ -885,7 +885,8 @@ impl App {
             add("Audio", format!("{} {} Hz, {} ch", codec_label(&a.codec), a.rate, a.channels));
         }
         if let Some(k) = self.player.sink() {
-            add("Output", format!("{} Hz, {} ch, {:.0} ms away", k.rate, k.channels, k.latency() * 1000.0));
+            let form = if k.form.is_empty() { String::new() } else { format!(", {}", k.form) };
+            add("Output", format!("{} Hz, {} ch{form}, {:.0} ms away", k.rate, k.channels, k.latency() * 1000.0));
             add("Sound buffer", format!("{:.0} ms, {} gaps", k.buffered() * 1000.0, k.underruns.load(Relaxed)));
         }
         add("Input", format!("{:.0} kbit/s", s.stats.bitrate.load(Relaxed) as f64 / 1000.0));

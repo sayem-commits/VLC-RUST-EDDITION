@@ -141,16 +141,19 @@ fn main() {
     });
     let loaded = Settings::load();
     let mut set = loaded.clone();
+    let mut turn = None;
     if set.single_instance && !a.new_window {
         let mut files = a.files.clone();
         if a.enqueue && !files.is_empty() {
             files.insert(0, "--enqueue".into());
         }
-        if instance::hand_over(&files) {
-            return;
-        }
+        turn = match instance::hand_over_or_start(&files) {
+            Ok(t) => t,
+            Err(()) => return,
+        };
     }
     log::info!("{}", vlcr::versions());
+    log::debug!("FFmpeg was built with {}", vlcr::ff::configuration());
     if let Some(r) = a.repeat {
         set.repeat = r;
     }
@@ -191,13 +194,19 @@ fn main() {
                 let c = cc.egui_ctx.clone();
                 app.others = instance::listen(move || c.request_repaint());
             }
+            drop(turn);
+            #[cfg(windows)]
+            {
+                vlcr::win::own_window(cc);
+                app.use_media_controls();
+            }
             if let Some(r) = a.rate {
                 app.set_speed(r);
                 app.osd = None;
             }
             app.first_subtitles = a.subs.clone();
             if !a.files.is_empty() {
-                app.open(&a.files);
+                app.open_given(std::time::Instant::now(), &a.files);
                 if let (Some(t), Some(id)) = (a.start, app.list.current) {
                     app.play_at(id, Some(t));
                 }

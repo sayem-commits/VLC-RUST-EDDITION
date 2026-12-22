@@ -17,6 +17,8 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
+  public static void Tap(byte k) { keybd_event(k, 0, 1, IntPtr.Zero); System.Threading.Thread.Sleep(40); keybd_event(k, 0, 3, IntPtr.Zero); }
   delegate bool E(IntPtr h, IntPtr p);
   [DllImport("user32.dll")] static extern bool EnumWindows(E e, IntPtr p);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
@@ -32,7 +34,7 @@ function Shot($n) {
   [System.Drawing.Graphics]::FromImage($m).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
   $m.Save("$Out\$n.png"); Write-Host "[shot] $n"
 }
-function Get-State { $a = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(':x')); try { $s = Invoke-RestMethod -TimeoutSec 4 -Headers @{Authorization = "Basic $a"} 'http://127.0.0.1:8099/requests/status.json'; "$($s.state) $($s.time)/$($s.length) pos $($s.position) full $($s.fullscreen)" } catch { "no answer: $_" } }
+function Get-State { $a = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(':x')); try { $s = Invoke-RestMethod -TimeoutSec 4 -Headers @{Authorization = "Basic $a"} 'http://127.0.0.1:8099/requests/status.json'; "$($s.state) $($s.time)/$($s.length) pos $([math]::Round($s.position, 3)) full $($s.fullscreen), shown $($s.stats.displayedpictures) lost $($s.stats.lostpictures), sound lost $($s.stats.lostabuffers)" } catch { "no answer: $_" } }
 function Rect { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); $script:r = $r; "window $($r.L),$($r.T) $($r.Rt - $r.L)x$($r.B - $r.T) max $([W]::IsZoomed($h)) min $([W]::IsIconic($h)) style $('{0:x}' -f [W]::GetWindowLong($h, -16))" }
 function Key($k) { [void][W]::SetForegroundWindow($h); Start-Sleep -Milliseconds 150; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 900 }
 function Click($x, $y) { [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 250; [W]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 60; [W]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 900 }
@@ -63,6 +65,15 @@ Drag ($r.Rt - 3) ($r.B - 3) (-100) (-50); Rect; Shot '04-resized'
 [void][W]::SetCursorPos($r.L + 400, $r.T + 300); Start-Sleep -Milliseconds 300
 Click ($r.Rt - 63) ($r.T + 20); Rect; Shot '05-max'; Click ($r.Rt - 63) ($r.T + 20); Rect
 Click ($r.Rt - 105) ($r.T + 20); Rect; Get-State; $q = Start-It @() 'app2.txt'; Start-Sleep 2; Rect; Get-State
+"=== media keys: play/pause twice, stop at the end of all this; first with the window in front, then without"
+Get-State; [W]::Tap(0xB3); Start-Sleep 1; Get-State; Shot '11-media'; [W]::Tap(0xB3); Start-Sleep 1; Get-State
+$n = Start-Process notepad -PassThru; Start-Sleep 3; [void][W]::SetForegroundWindow([W]::Main($n.Id)); Start-Sleep 1
+[W]::Tap(0xB3); Start-Sleep 1; Get-State; [W]::Tap(0xB3); Start-Sleep 1; Get-State
+Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\media.ps1"; Get-State
+"=== taskbar"
+[void][W]::SetCursorPos(1022, 876); Start-Sleep 2; Shot '12-taskbar'
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [void][W]::SetCursorPos(800, 300); Start-Sleep 1
 "=== mini player, dialog"
 Key '^+m'; Start-Sleep 1; Rect; Shot '06-mini'; Key '^+m'; Start-Sleep 1; Rect
 Key '^o'; Start-Sleep 3; Shot '07-dialog'; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
@@ -72,6 +83,16 @@ $c1 = $p.TotalProcessorTime; Start-Sleep 6; $p.Refresh(); "cpu $((($p.TotalProce
 Rect; Click ($r.Rt - 21) ($r.T + 20); [void]$p.WaitForExit(6000); "closed $($p.HasExited), exit $($p.ExitCode)"
 Get-ChildItem $env:VLC_RUST_HOME | % { $_.Name }; Get-Content -Raw "$env:VLC_RUST_HOME\history.json"
 "=== log"; Get-Content "$Out\app.txt" | Select-String -NotMatch 'DEBUG ffmpeg' | Select-Object -Last 80
+"=== sound: starts without a device, then one appears"
+foreach ($r in 'HKCU:', 'HKLM:') { foreach ($k in '', '\NonPackaged') { $q = "$r\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone$k"; New-Item -Force $q | Out-Null; Set-ItemProperty $q Value Allow } }
+$p = Start-It @('-vv', "`"$clip`"") 'app5.txt'; Start-Sleep 4; Get-State; Shot '13-no-sound'
+git clone -q --depth 1 https://github.com/LABSN/sound-ci-helpers "$env:RUNNER_TEMP\cable" 2>&1 | Out-Host
+& "$env:RUNNER_TEMP\cable\windows\setup_sound.ps1" *>&1 | Out-Host
+Start-Sleep 6; Get-State; Shot '14-sound'; $p.Kill(); Start-Sleep 1
+Get-Content "$Out\app5.txt" | Select-String 'audio|sound'
+Get-CimInstance Win32_SoundDevice | Format-Table Name, Status | Out-String
+python -m pip install -q numpy scipy sounddevice 2>&1 | Out-Host
+$env:PYTHONIOENCODING = 'utf-8'; python "$PSScriptRoot\sound.py" $Out $exe 2>&1 | Out-Host
 "=== OpenGL of the driver"
 curl.exe -fsSL --retry 5 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z
 7z x -y -omesa mesa.7z | Out-Null

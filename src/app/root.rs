@@ -156,11 +156,9 @@ impl App {
             let r = self.answer(&a);
             let _ = a.reply.send(r);
         }
-        let more: Vec<Vec<String>> = self.others.iter().flat_map(|o| o.try_iter()).collect();
-        for files in more {
-            if !files.is_empty() {
-                self.open(&files);
-            }
+        let more: Vec<_> = self.others.iter().flat_map(|o| o.try_iter()).collect();
+        for (at, files) in more {
+            self.open_given(at, &files);
             self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -236,6 +234,11 @@ impl App {
             cat.insert(format!("Stream {}", s.index), o);
         }
         let chapters: Vec<usize> = (0..self.info.as_ref().map_or(0, |i| i.chapters.len())).collect();
+        let stats = self.session().map(|s| {
+            let n = |v: &std::sync::atomic::AtomicU64| v.load(std::sync::atomic::Ordering::Relaxed);
+            let s = &s.stats;
+            json!({"displayedpictures": n(&s.shown), "lostpictures": n(&s.late), "decodedvideo": n(&s.decoded), "decodedaudio": n(&s.audio_blocks), "readbytes": n(&s.bytes), "inputbitrate": n(&s.bitrate) as f64 / 8e6, "demuxcorrupted": n(&s.decode_errors)})
+        });
         json!({
             "apiversion": 3,
             "version": format!("3.0.21 VLC Rust Edition {}", env!("CARGO_PKG_VERSION")),
@@ -251,6 +254,7 @@ impl App {
             "random": self.set.shuffle,
             "loop": self.set.repeat == Repeat::All,
             "repeat": self.set.repeat == Repeat::One,
+            "stats": stats,
             "currentplid": self.list.current.filter(|_| open).map_or(-1, |c| c as i64),
             "aspectratio": super::ASPECTS[self.view.aspect].0.to_lowercase(),
             "seek_sec": self.set.jump_short as i64,

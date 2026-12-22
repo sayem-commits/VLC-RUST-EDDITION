@@ -9,9 +9,10 @@ mod screen;
 
 use common::{H, Spec, W, dir, make};
 use desk::Desk;
-use egui::{Pos2, Rect, pos2, vec2};
+use egui::{Pos2, Rect, ResizeDirection, ViewportCommand, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 use vlcr::app::actions::Action;
 use vlcr::app::history::{History, Played};
 use vlcr::app::{Page, Panel};
@@ -176,6 +177,91 @@ fn a_video_by_mouse_and_keyboard() {
     d.key("S");
     assert!(!d.app.player.is_open());
     assert_eq!(d.app.page, Page::Home);
+}
+
+#[test]
+fn the_edges_resize_the_window() {
+    let mut d = desk!("edges", 960, 540);
+    d.app.open(&[text(&video("edges", 5.0))]);
+    d.until("playing", |a| a.player.position() > 0.2);
+    let s = d.size();
+    use ResizeDirection as R;
+    for (x, y, want) in [(1.0, 1.0, R::NorthWest), (s.x / 2.0, 2.0, R::North), (s.x - 1.0, 9.0, R::NorthEast), (s.x - 2.0, 300.0, R::East), (s.x - 3.0, s.y - 3.0, R::SouthEast), (300.0, s.y - 1.0, R::South), (2.0, s.y - 12.0, R::SouthWest), (0.0, 200.0, R::West)] {
+        d.commands.clear();
+        d.click(pos2(x, y));
+        assert!(d.commands.contains(&ViewportCommand::BeginResize(want)), "{want:?} at {x} {y}: {:?}", d.commands);
+        assert_eq!(d.commands.iter().filter(|c| matches!(c, ViewportCommand::StartDrag | ViewportCommand::BeginResize(_))).count(), 1, "{:?}", d.commands);
+        assert!(d.app.playing(), "the picture was clicked as well");
+    }
+    d.commands.clear();
+    d.click(pos2(300.0, 200.0));
+    assert!(!d.commands.iter().any(|c| matches!(c, ViewportCommand::BeginResize(_))) && !d.app.playing());
+}
+
+/// The Explorer starts the program once for each of the files that were chosen.
+#[test]
+fn files_from_several_starts() {
+    let mut d = desk!("starts", 640, 400);
+    d.app.set.autoplay_folder = true;
+    let dir = std::env::temp_dir().join(format!("vlcr-starts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = video("starts", 5.0);
+    let copies: Vec<String> = (1..=4)
+        .map(|i| {
+            let p = dir.join(format!("Part {i}.mkv"));
+            std::fs::copy(&f, &p).unwrap();
+            text(&p)
+        })
+        .collect();
+    let t = Instant::now();
+    let at = |ms: u64| t + Duration::from_millis(ms);
+    // The one that was clicked comes first, the others in any order.
+    d.app.open_given(at(0), &copies[1..2]);
+    d.until("playing", |a| a.player.position() > 0.1);
+    let id = d.app.list.current;
+    d.app.open_given(at(40), &copies[3..4]);
+    d.app.open_given(at(900), &copies[0..1]);
+    let urls = |d: &Desk| d.app.list.items.iter().map(|e| e.url.clone()).collect::<Vec<_>>();
+    assert_eq!(urls(&d), [copies[0].clone(), copies[1].clone(), copies[3].clone()]);
+    assert!(d.app.list.current == id && d.app.playing() && d.app.player.position() > 0.1);
+    // Much later it is something new, which brings its neighbours along.
+    d.app.open_given(at(5000), &copies[2..3]);
+    assert_eq!(urls(&d), copies);
+    assert_eq!(d.app.list.current_index(), Some(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Media keys and the like, and what the system is told.
+#[test]
+fn the_controls_of_the_system() {
+    use vlcr::app::playing::{Press, State};
+    let mut d = desk!("system", 640, 400);
+    d.run(0.2);
+    assert_eq!(d.app.teller.said.state, State::Stopped);
+    let f = video("system", 30.0);
+    d.app.open(&[text(&f), text(&f)]);
+    d.until("told of the video", |a| a.teller.said.state == State::Playing && a.teller.said.duration.is_some());
+    let s = d.app.teller.said.clone();
+    assert!(s.video && s.seekable && s.next && s.speed == 1.0 && !s.title.is_empty(), "{s:?}");
+    let press = d.app.teller.presser(&d.ctx);
+    press(Press::Play);
+    d.run(0.2);
+    assert!(d.app.playing(), "it plays already");
+    press(Press::Pause);
+    d.run(0.3);
+    assert!(!d.app.playing() && d.app.teller.said.state == State::Paused);
+    press(Press::Toggle);
+    press(Press::To(20.0));
+    d.run(0.5);
+    assert!(d.app.playing() && d.app.player.position() > 19.9);
+    assert!((d.app.teller.at - 20.0).abs() < 0.5, "{}", d.app.teller.at);
+    press(Press::Next);
+    d.run(0.4);
+    assert_eq!(d.app.list.current_index(), Some(1));
+    assert!(!d.app.teller.said.next);
+    press(Press::Stop);
+    d.run(0.3);
+    assert_eq!(d.app.teller.said.state, State::Stopped);
 }
 
 #[test]

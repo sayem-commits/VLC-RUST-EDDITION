@@ -66,7 +66,7 @@ impl Thumbs {
     pub fn set_media(&mut self, url: &str, options: Vec<(String, String)>, duration: f64) {
         self.step = (duration / 180.0).clamp(1.0, 30.0);
         let mut s = self.sh.st.lock();
-        if s.media != url {
+        if s.media != url || s.options != options {
             s.media = url.to_string();
             s.options = options;
             s.moments.clear();

@@ -263,3 +263,58 @@ fn a_newer_version_is_noticed() {
     }
     assert!(online::newer_version().unwrap_err().contains("unexpected"));
 }
+
+/// A media server with one folder of 700 songs, which it gives out in parts.
+#[test]
+fn media_servers_are_found_and_searched() {
+    let _g = alone();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut r = BufReader::new(c);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && r.read_line(&mut head).unwrap_or(0) > 0 {}
+            let n = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            let mut body = vec![0; n];
+            r.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let get = |t: &str| vlcr::playlist::xml_text(&body, t).unwrap_or_default();
+            let out = if head.starts_with("GET /desc.xml") {
+                "<root><device><friendlyName>Attic &amp; cellar</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/no</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>".to_string()
+            } else {
+                assert!(head.starts_with("POST /ctl") && head.contains("SOAPACTION: \"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\""), "{head}");
+                let (list, got, total) = if get("ObjectID") == "0" {
+                    ("<container id=\"a&amp;b\"><dc:title>Songs</dc:title></container>".to_string(), 1, 1)
+                } else {
+                    assert_eq!(get("ObjectID"), "a&b");
+                    let from: usize = get("StartingIndex").parse().unwrap();
+                    let to = 700.min(from + 300);
+                    ((from..to).map(|i| format!("<item id=\"{i}\"><dc:title>Song {i}</dc:title><res protocolInfo=\"http-get:*:audio/mpeg:*\">http://127.0.0.1/{i}.mp3</res></item>")).collect(), to - from, 700)
+                };
+                let didl = vlcr::playlist::xml_escape(&format!("<DIDL-Lite>{list}</DIDL-Lite>"));
+                format!("<s:Envelope><s:Body><u:BrowseResponse><Result>{didl}</Result><NumberReturned>{got}</NumberReturned><TotalMatches>{total}</TotalMatches></u:BrowseResponse></s:Body></s:Envelope>")
+            };
+            write!(r.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
+        }
+    });
+    let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    unsafe { std::env::set_var("VLC_RUST_SSDP", u.local_addr().unwrap().to_string()) };
+    std::thread::spawn(move || {
+        let mut b = [0; 2000];
+        while let Ok((n, from)) = u.recv_from(&mut b) {
+            assert!(b[..n].starts_with(b"M-SEARCH * HTTP/1.1\r\n"));
+            u.send_to(format!("HTTP/1.1 200 OK\r\nST: x\r\nLocation: http://127.0.0.1:{port}/desc.xml\r\n\r\n").as_bytes(), from).unwrap();
+        }
+    });
+    let found = Mutex::new(vec![]);
+    vlcr::upnp::find(&|s| found.lock().unwrap().push(s));
+    let found = found.into_inner().unwrap();
+    assert_eq!(found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Attic & cellar"], "each of them once");
+    let top = vlcr::upnp::browse(&found[0], "0").unwrap();
+    assert_eq!((top.len(), top[0].title.as_str(), top[0].id.as_str()), (1, "Songs", "a&b"));
+    let songs = vlcr::upnp::browse(&found[0], &top[0].id).unwrap();
+    assert_eq!((songs.len(), songs[699].title.as_str(), songs[699].entry().url.as_str()), (700, "Song 699", "http://127.0.0.1/699.mp3"));
+    let gone = vlcr::upnp::Server { name: "Gone".into(), control: "http://127.0.0.1:1/x".into() };
+    assert!(vlcr::upnp::browse(&gone, "0").unwrap_err().contains("does not answer"));
+}

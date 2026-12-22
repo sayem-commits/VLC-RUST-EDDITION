@@ -27,11 +27,13 @@ pub struct Spec {
     pub tone_at: Option<f64>,
     pub float: bool,
     pub rate: i32,
+    /// Kind of file, if its name does not tell.
+    pub format: Option<&'static str>,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { size: (W, H), fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, first_picture: 0, tone_at: None, float: false, rate: RATE }
+        Spec { size: (W, H), fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, first_picture: 0, tone_at: None, float: false, rate: RATE, format: None }
     }
 }
 
@@ -91,7 +93,7 @@ pub fn decode(f: &[f32]) -> Option<i64> {
 
 pub fn make(name: &str, s: &Spec) -> PathBuf {
     let path = dir().join(name);
-    let mut m = Muxer::create(&path.to_string_lossy(), None, Arc::default()).unwrap();
+    let mut m = Muxer::create(&path.to_string_lossy(), s.format, Arc::default()).unwrap();
     let gh = m.wants_global_header();
     let mut v = s.video.map(|c| {
         Encoder::open(c, &[], gh, |x| {
@@ -188,6 +190,117 @@ pub fn joined(name: &str, size: (i32, i32)) -> PathBuf {
     d.extend(std::fs::read(make(&format!("b-{name}"), &b)).unwrap());
     let p = dir().join(name);
     std::fs::write(&p, d).unwrap();
+    p
+}
+
+fn put(b: &mut Vec<u8>, at: usize, d: &[u8]) {
+    b.resize(b.len().max(at + d.len()), 0);
+    b[at..at + d.len()].copy_from_slice(d);
+}
+
+/// A DVD with a warning of one second as its first title, and a film of 5 seconds as its second. The
+/// two halves of the film lie in the wrong order on the disc, and each has a clock of its own.
+pub fn dvd(name: &str) -> PathBuf {
+    let v = dir().join(name).join("VIDEO_TS");
+    std::fs::create_dir_all(&v).unwrap();
+    let mut vob = vec![];
+    let mut cells = vec![];
+    for (i, (secs, first)) in [(1.0, 1000), (3.0, 50), (2.0, 0)].iter().enumerate() {
+        let s = Spec { video: Some("mpeg2video"), audio: Some("pcm_dvd"), secs: *secs, first_picture: *first, first_sample: *first as i64 * 1920, gop: 10, format: Some("dvd"), ..Default::default() };
+        let mut d = std::fs::read(make(&format!("{name}-{i}.vob"), &s)).unwrap();
+        assert_eq!(d.len() % 2048, 0);
+        // The disc says at certain places what time it is; FFmpeg leaves that empty.
+        let pts = |s: &[u8]| (s[17] == 0xE0 && s[21] & 0x80 != 0).then(|| (s[23] as u32 >> 1 & 7) << 30 | (s[24] as u32) << 22 | (s[25] as u32 >> 1) << 15 | (s[26] as u32) << 7 | s[27] as u32 >> 1);
+        let times: Vec<Option<u32>> = d.chunks(2048).map(pts).collect();
+        let mut marks = 0;
+        for (k, s) in d.chunks_mut(2048).enumerate() {
+            if s[0x26..0x2A] == [0, 0, 1, 0xBF] {
+                s[0x39..0x3D].copy_from_slice(&times[k..].iter().flatten().next().unwrap().to_be_bytes());
+                marks += 1;
+            }
+        }
+        assert!(marks >= *secs as usize);
+        cells.push((vob.len() as u32 / 2048, (vob.len() + d.len()) as u32 / 2048 - 1));
+        vob.extend(d);
+    }
+    // In two files, as on a disc with more than 1 GB.
+    let half = vob.len() / 4096 * 2048;
+    std::fs::write(v.join("VTS_01_1.VOB"), &vob[..half]).unwrap();
+    std::fs::write(v.join("VTS_01_2.VOB"), &vob[half..]).unwrap();
+
+    let mut main = b"DVDVIDEO-VMG".to_vec();
+    put(&mut main, 0xC4, &1u32.to_be_bytes());
+    put(&mut main, 2048, &[0, 2, 0, 0, 0, 0, 0, 31]);
+    put(&mut main, 2056, &[0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0]);
+    main.resize(4096, 0);
+    std::fs::write(v.join("VIDEO_TS.IFO"), main).unwrap();
+
+    let mut b = b"DVDVIDEO-VTS".to_vec();
+    put(&mut b, 0xC8, &1u32.to_be_bytes());
+    put(&mut b, 0xCC, &2u32.to_be_bytes());
+    // PAL, 16:9; one sound track of plain samples in English, two subtitle tracks.
+    put(&mut b, 0x200, &[0x5C, 0, 0, 1, 0x80, 1]);
+    put(&mut b, 0x206, b"en");
+    put(&mut b, 0x255, &[2, 1, 0]);
+    put(&mut b, 0x258, b"bn");
+    put(&mut b, 0x25E, b"de");
+    // Chapters: one for the warning, two for the film.
+    put(&mut b, 2048, &[0, 2, 0, 0, 0, 0, 0, 27, 0, 0, 0, 16, 0, 0, 0, 20]);
+    put(&mut b, 2064, &[0, 1, 0, 1, 0, 2, 0, 1, 0, 2, 0, 2]);
+    put(&mut b, 4096, &[0, 2, 0, 0, 0, 0, 0, 0]);
+    let time = |s: u8| [0, 0, s, 0x40];
+    for (i, (secs, list)) in [(1u8, vec![0usize]), (5, vec![2, 1])].iter().enumerate() {
+        let at = 32 + i * 1024;
+        put(&mut b, 4096 + 8 + i * 8 + 4, &(at as u32).to_be_bytes());
+        let c = 4096 + at;
+        put(&mut b, c, &[0, 0, list.len() as u8, list.len() as u8]);
+        put(&mut b, c + 4, &time(*secs));
+        put(&mut b, c + 0x0C, &[0x80, 0]);
+        put(&mut b, c + 0x1C, &[0x80, 0, 0, 0, 0x80 | 1, 3, 0, 0]);
+        put(&mut b, c + 0xA4, &[0, 235, 128, 128, 0, 16, 128, 128]);
+        put(&mut b, c + 0xE6, &[0, 0xF0, 1, 0]);
+        for (k, n) in list.iter().enumerate() {
+            put(&mut b, c + 0xF0 + k, &[k as u8 + 1]);
+            let mut e = vec![if k > 0 { 2 } else { 0 }, 0, 0, 0];
+            e.extend(time([1, 3, 2][*n]));
+            e.extend(cells[*n].0.to_be_bytes());
+            e.extend([0; 8]);
+            e.extend(cells[*n].1.to_be_bytes());
+            put(&mut b, c + 0x100 + k * 24, &e);
+        }
+    }
+    b.resize(4 * 2048, 0);
+    std::fs::write(v.join("VTS_01_0.IFO"), b).unwrap();
+    v.parent().unwrap().to_path_buf()
+}
+
+/// The same DVD as an image.
+pub fn image_of(disc: &Path) -> PathBuf {
+    let entry = |name: &[u8], first: u32, size: usize| {
+        let mut e = vec![0; 33];
+        e[2..6].copy_from_slice(&first.to_le_bytes());
+        e[10..14].copy_from_slice(&(size as u32).to_le_bytes());
+        e[32] = name.len() as u8;
+        e.extend(name);
+        e.resize(e.len().next_multiple_of(2), 0);
+        e[0] = e.len() as u8;
+        e
+    };
+    let mut img = vec![0; 16 * 2048];
+    put(&mut img, 16 * 2048, b"\x01CD001");
+    put(&mut img, 16 * 2048 + 156, &entry(&[0], 18, 2048));
+    put(&mut img, 18 * 2048, &[entry(&[0], 18, 2048), entry(&[1], 18, 2048), entry(b"VIDEO_TS", 19, 2048)].concat());
+    let (mut at, mut names) = (20, vec![]);
+    for f in std::fs::read_dir(disc.join("VIDEO_TS")).unwrap().flatten() {
+        let b = std::fs::read(f.path()).unwrap();
+        names.extend(entry(format!("{};1", f.file_name().to_string_lossy()).as_bytes(), at, b.len()));
+        put(&mut img, at as usize * 2048, &b);
+        at += b.len().div_ceil(2048) as u32;
+    }
+    put(&mut img, 19 * 2048, &names);
+    img.resize(img.len().next_multiple_of(2048), 0);
+    let p = disc.with_extension("iso");
+    std::fs::write(&p, img).unwrap();
     p
 }
 

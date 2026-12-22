@@ -218,6 +218,8 @@ struct Vid {
     with: Option<(&'static str, P)>,
     /// How much of the picture counts, if the encoder needs it larger.
     cut: Option<(i32, i32)>,
+    /// Pictures have to be stored in the order they are shown in: AVI does not say when each is due.
+    in_order: bool,
 }
 impl Drop for Vid {
     fn drop(&mut self) {
@@ -320,7 +322,7 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
             VideoPlan::Copy => return Err(format!("this format cannot hold {} video without converting it", crate::engine::info::codec_label(&s.codec))),
             VideoPlan::Encode { codec, level, height, fps, deinterlace } => {
                 let dec = Decoder::open(input.stream(s.index), &DecoderOptions::default()).map_err(says("the picture cannot be decoded"))?;
-                add(s.index, What::Video(Box::new(Vid { dec, filter: None, enc: None, codec: *codec, level: *level, height: *height, fps: *fps, deinterlace: *deinterlace, rotation: s.rotation, source_fps: s.fps, last: i64::MIN, lut: None, with: None, cut: None })));
+                add(s.index, What::Video(Box::new(Vid { dec, filter: None, enc: None, codec: *codec, level: *level, height: *height, fps: *fps, deinterlace: *deinterlace, rotation: s.rotation, source_fps: s.fps, last: i64::MIN, lut: None, with: None, cut: None, in_order: plan.format == "avi" })));
             }
         }
     }
@@ -895,7 +897,9 @@ fn open_encoder(v: &Vid, name: &str, g: &Frame, global: bool) -> Result<Encoder,
             if !matches!(v.codec, VCodec::ProRes | VCodec::Ffv1 | VCodec::Gif) {
                 c.gop_size = if v.codec == VCodec::Mpeg2 { 15 } else { (fps * 4.0).round() as i32 };
             }
-            if matches!(v.codec, VCodec::Mpeg4 | VCodec::Mpeg2) {
+            if v.in_order {
+                c.max_b_frames = 0;
+            } else if matches!(v.codec, VCodec::Mpeg4 | VCodec::Mpeg2) {
                 c.max_b_frames = 2;
             }
             c.bit_rate = bitrate;

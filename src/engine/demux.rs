@@ -90,17 +90,11 @@ pub fn resolve(src: &Source) -> Result<Source, String> {
             out.url = big.path().to_string_lossy().into_owned();
         }
     } else if scheme == "dvd" || vts.join("VIDEO_TS.IFO").exists() || vts.join("video_ts.ifo").exists() || is_iso {
-        if ff::has_input_format("dvdvideo") {
-            out.format = Some("dvdvideo".into());
-            out.url = path.to_string_lossy().into_owned();
-            // By itself it would take the first title, which often is a warning or a logo.
-            if !out.options.iter().any(|o| o.0 == "title")
-                && let Some(n) = super::dvd::longest(&super::dvd::titles(&path))
-            {
-                out.options.push(("title".into(), n.to_string()));
-            }
+        if super::dvd::titles(&path).is_empty() {
+            // Without its tables: the largest film there is.
+            out.url = largest_title(&vts).ok_or(if is_iso || scheme == "dvd" { "there is no DVD in there" } else { "no title found on this DVD" })?;
         } else {
-            out.url = largest_title(&vts).ok_or(if is_iso || scheme == "dvd" { "this FFmpeg build cannot read DVDs" } else { "no title found on this DVD" })?;
+            out.url = path.to_string_lossy().into_owned();
         }
     } else if path.is_dir() {
         return Err("this folder holds no disc".into());
@@ -166,11 +160,11 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
     let mut info = MediaInfo::read(&input, &src.url);
     if src.format.is_some() {
         info.network = true;
-        info.seekable = src.format.as_deref() == Some("dvdvideo");
-        if info.seekable {
-            info.titles = super::dvd::titles(Path::new(&src.url));
-            info.on_title = src.options.iter().find(|o| o.0 == "title").and_then(|o| o.1.parse().ok()).unwrap_or(1);
-        }
+        info.seekable = false;
+    }
+    if input.dvd.is_some() {
+        info.titles = super::dvd::titles(Path::new(&src.url));
+        info.on_title = super::dvd::wanted(&info.titles, &src.options).unwrap_or(1);
     }
     info.url = s.source.url.clone();
     if !info.has_video() && !info.has_audio() {
@@ -501,6 +495,8 @@ impl Demux {
                 if let Some(d) = self.info.duration {
                     let _ = self.input.seek_byte_ratio(t / d);
                 }
+            } else if let Some(v) = self.s.selection().video.filter(|_| !self.info.network && self.input.format_name().starts_with("mpeg")) {
+                self.back_to_a_key_picture(v, target);
             }
         } else {
             self.s.notice("This stream cannot be rewound");
@@ -515,6 +511,45 @@ impl Demux {
             q.clear();
             q.push(Item::Flush(f));
         }
+    }
+
+    /// Recordings of television and discs have no list of their key pictures, so a jump may end in
+    /// front of any picture, and nothing could be shown until the next key picture comes. Goes back to
+    /// where one can be read that is not later than `target`.
+    fn back_to_a_key_picture(&mut self, video: usize, target: f64) {
+        let mut p = Packet::new();
+        for back in [0.0, 0.6, 1.6, 4.0, 10.0] {
+            let to = (target - back).max(self.info.start);
+            if back > 0.0 && self.input.seek(to).is_err() {
+                break;
+            }
+            let mut found = to <= self.info.start;
+            for _ in 0..20_000 {
+                p.unref();
+                if self.s.ctl.lock().seek.is_some() {
+                    // The user has moved on already.
+                    return;
+                }
+                if found || self.input.read(&mut p).is_err() {
+                    break;
+                }
+                if p.stream() != video {
+                    continue;
+                }
+                let tb = self.input.stream(video).time_base;
+                let (shown, read) = (ff::ts_secs(p.raw().pts, tb), ff::ts_secs(p.raw().dts, tb));
+                // Not every picture says when it is shown. It may be a few pictures after it is read.
+                found = p.is_key() && shown.or(read.map(|t| t + 0.2)).is_some_and(|t| t <= target + 0.001);
+                if read.or(shown).is_some_and(|t| t > target) {
+                    break;
+                }
+            }
+            if found {
+                let _ = self.input.seek(to);
+                return;
+            }
+        }
+        let _ = self.input.seek(target);
     }
 
     fn select_video(&mut self, i: Option<usize>) {

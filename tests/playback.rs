@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use vlcr::engine::Event;
+use vlcr::engine::{Event, Kind};
 use vlcr::settings::{Passthrough, Settings};
 
 #[test]
@@ -43,6 +43,31 @@ fn seeks_land_exactly() {
         let want = (t * RATE as f64) as i64;
         // The first samples are faded in and cannot be read.
         assert!(r.0 >= want && r.0 - want < RATE as i64 / 100, "sound after seeking to {t} starts at {}", r.0 as f64 / RATE as f64);
+    }
+}
+
+/// Recordings of television and discs have no list of their key pictures.
+#[test]
+fn seeks_land_exactly_in_mpeg_streams() {
+    for name in ["seek.ts", "seek.mpg"] {
+        let f = make(name, &Spec { video: Some("mpeg2video"), audio: Some("mp2"), gop: 40, b_frames: 2, ..Default::default() });
+        let mut r = Rig::new("seek-mpeg");
+        r.open(&f);
+        assert!(r.run(3.0, |r| r.shown.len() > 5));
+        // In the middle of a picture, since the clock of such files may be a hair off.
+        for t in [3.51, 1.013, 5.22, 0.0, 2.98, 1.62] {
+            r.shown.clear();
+            r.p.seek(t, true);
+            assert!(r.run(3.0, |r| r.shown.len() > 5), "{name}: seek to {t}: {:?}", r.shown);
+            let first = (t * 25.0f64 + 1e-6).floor() as u32;
+            assert_eq!(r.numbers()[..5], (first..first + 5).collect::<Vec<_>>()[..], "{name}: seek to {t}");
+        }
+        assert!(r.off.iter().all(|o| o.abs() < 0.03), "{:?}", r.off);
+        r.shown.clear();
+        r.p.seek(3.4, false);
+        assert!(r.run(3.0, |r| r.shown.len() > 5));
+        // Pictures that refer to the next one push the key picture back by one.
+        assert_eq!(r.numbers()[..3], [81, 82, 83], "{name}: the key picture before");
     }
 }
 
@@ -126,6 +151,45 @@ fn another_rate_starts_the_device_anew() {
         assert_eq!(runs.len(), 1, "{runs:?}");
         // Not even the start is faded.
         assert_eq!(runs[0], (1, last), "at {rate}");
+    }
+}
+
+/// The film of a DVD is put together from pieces that lie anywhere on the disc.
+#[test]
+fn a_film_from_a_dvd() {
+    let disc = dvd("disc");
+    let iso = image_of(&disc);
+    for f in [disc, iso] {
+        let mut r = Rig::new("dvd");
+        r.open(&f);
+        assert!(r.run(8.0, |r| r.ended()), "{:?}", r.events);
+        let i = r.p.info().unwrap();
+        assert_eq!((i.titles.len(), i.on_title), (2, 2), "the longer one is the film");
+        assert_eq!(i.chapters.iter().map(|c| c.start).collect::<Vec<_>>(), [0.0, 2.0]);
+        assert!((i.duration.unwrap() - 5.0).abs() < 0.1, "{:?}", i.duration);
+        let of = |k| i.of(k).map(|s| s.lang.clone()).collect::<Vec<_>>();
+        assert_eq!((of(Kind::Audio), of(Kind::Subtitle)), (vec!["en".to_string()], vec!["bn".to_string(), "de".into()]));
+        assert_eq!(r.numbers(), (0..125).collect::<Vec<_>>());
+        assert!(r.off.iter().all(|o| o.abs() < 0.03), "{:?}", r.off);
+        let sound = runs(&r.sound(2));
+        assert_eq!(sound.len(), 1, "{sound:?}");
+        assert_eq!(sound[0].1, 125 * 1920 - 1);
+
+        let mut r = Rig::new("dvd");
+        r.open(&f);
+        r.p.seek(3.0, true);
+        assert!(r.run(4.0, |r| r.shown.len() > 5));
+        assert_eq!(r.numbers()[..3], [75, 76, 77]);
+        r.shown.clear();
+        r.p.seek(1.0, true);
+        assert!(r.run(4.0, |r| r.shown.len() > 5));
+        assert_eq!(r.numbers()[..3], [25, 26, 27]);
+
+        // The warning, for those who want to see it.
+        let mut r = Rig::new("dvd");
+        r.p.open(vlcr::engine::Source { options: vec![("title".into(), "1".into())], ..source(&f) }, None);
+        assert!(r.run(4.0, |r| r.ended()), "{:?}", r.events);
+        assert_eq!(r.numbers(), (1000..1025).collect::<Vec<_>>());
     }
 }
 

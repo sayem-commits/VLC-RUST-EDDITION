@@ -26,6 +26,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub const EOF: Error = Error(sys::AVERROR_EOF);
+    /// Not one of FFmpeg's.
+    pub const PROTECTED: Error = Error(-0x4C4F434B);
     pub fn again() -> Error {
         Error(sys::AVERROR(libc::EAGAIN))
     }
@@ -42,6 +44,9 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Error::PROTECTED {
+            return write!(f, "this disc is protected against copying, which this player cannot undo");
+        }
         let mut buf = [0 as c_char; 256];
         unsafe { sys::av_strerror(self.0, buf.as_mut_ptr(), buf.len()) };
         write!(f, "{}", cstr(buf.as_ptr()))
@@ -162,6 +167,25 @@ impl Default for Dict {
 impl Drop for Dict {
     fn drop(&mut self) {
         unsafe { sys::av_dict_free(&mut self.0) }
+    }
+}
+
+pub fn set_tag(d: &mut *mut sys::AVDictionary, k: &str, v: &str) {
+    if !v.is_empty() {
+        unsafe { sys::av_dict_set(d, c(k).as_ptr(), c(v).as_ptr(), 0) };
+    }
+}
+
+/// Gives a stream the data its decoder starts with.
+pub fn set_extradata(p: &mut sys::AVCodecParameters, d: &[u8]) {
+    unsafe {
+        sys::av_freep(&mut p.extradata as *mut _ as *mut c_void);
+        p.extradata_size = 0;
+        p.extradata = sys::av_mallocz(d.len() + sys::AV_INPUT_BUFFER_PADDING_SIZE as usize) as *mut u8;
+        if !p.extradata.is_null() {
+            ptr::copy_nonoverlapping(d.as_ptr(), p.extradata, d.len());
+            p.extradata_size = d.len() as c_int;
+        }
     }
 }
 
@@ -464,6 +488,8 @@ pub struct Input {
     pub interrupt: Arc<Interrupt>,
     /// Set if it does not read by itself.
     own: *mut sys::AVIOContext,
+    /// Set for titles of DVDs.
+    pub dvd: Option<crate::engine::dvd::Extra>,
 }
 unsafe impl Send for Input {}
 
@@ -506,9 +532,14 @@ unsafe extern "C" fn own_seek(p: *mut c_void, off: i64, whence: c_int) -> i64 {
 impl Input {
     pub fn open(url: &str, format: Option<&str>, options: &[(String, String)], interrupt: Arc<Interrupt>) -> Result<Input> {
         init();
+        if format.is_none()
+            && let Some(r) = crate::engine::dvd::open(url, options, interrupt.clone())
+        {
+            return r;
+        }
         if format.is_none() && url.to_ascii_lowercase().ends_with(".cda") {
             return match crate::cd::open(std::path::Path::new(url)) {
-                Ok(t) => Self::from_reader("track.wav", Box::new(t), interrupt),
+                Ok(t) => Self::from_reader("track.wav", None, Box::new(t), interrupt),
                 Err(e) => {
                     log::warn!("{url}: {e}");
                     Err(Error(sys::AVERROR(libc::EIO)))
@@ -536,17 +567,17 @@ impl Input {
             let mut d = Dict::from(options);
             // On failure avformat_open_input frees the context itself.
             check(sys::avformat_open_input(&mut ctx, c(url).as_ptr(), fmt as _, d.as_mut()))?;
-            Ok(Input { ctx, interrupt, own: ptr::null_mut() })
+            Ok(Input { ctx, interrupt, own: ptr::null_mut(), dvd: None })
         }
     }
 
     /// Opens a file already held in memory. `name` helps to recognise the format.
     pub fn from_memory(name: &str, data: Vec<u8>) -> Result<Input> {
-        Self::from_reader(name, Box::new(std::io::Cursor::new(data)), Arc::default())
+        Self::from_reader(name, None, Box::new(std::io::Cursor::new(data)), Arc::default())
     }
 
     /// Opens what `from` gives as if it were a file with that name.
-    pub fn from_reader(name: &str, from: Box<dyn ReadSeek>, interrupt: Arc<Interrupt>) -> Result<Input> {
+    pub fn from_reader(name: &str, format: Option<&str>, from: Box<dyn ReadSeek>, interrupt: Arc<Interrupt>) -> Result<Input> {
         init();
         unsafe {
             let mut ctx = sys::avformat_alloc_context();
@@ -558,14 +589,19 @@ impl Input {
             }
             (*ctx).pb = io;
             (*ctx).interrupt_callback = sys::AVIOInterruptCB { callback: Some(interrupt_cb), opaque: Arc::as_ptr(&interrupt) as *mut c_void };
-            let r = check(sys::avformat_open_input(&mut ctx, c(name).as_ptr(), ptr::null_mut(), ptr::null_mut()));
-            let me = Input { ctx, interrupt, own: io };
+            let fmt = format.map_or(ptr::null(), |f| sys::av_find_input_format(c(f).as_ptr()));
+            let r = check(sys::avformat_open_input(&mut ctx, c(name).as_ptr(), fmt as _, ptr::null_mut()));
+            let me = Input { ctx, interrupt, own: io, dvd: None };
             r.map(|_| me)
         }
     }
 
     pub fn find_streams(&mut self) -> Result<()> {
-        check(unsafe { sys::avformat_find_stream_info(self.ctx, ptr::null_mut()) }).map(|_| ())
+        check(unsafe { sys::avformat_find_stream_info(self.ctx, ptr::null_mut()) })?;
+        if let Some(d) = &self.dvd {
+            d.apply(self);
+        }
+        Ok(())
     }
     pub fn raw(&self) -> &sys::AVFormatContext {
         unsafe { &*self.ctx }

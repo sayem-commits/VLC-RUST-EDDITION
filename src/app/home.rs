@@ -8,8 +8,11 @@ use super::system::DriveKind;
 use super::{Action, App, Page, icons};
 use crate::engine::info::name_from_url;
 use crate::playlist::{is_audio, path_from_url};
+use crate::upnp::{Item, Kind, Server};
 use egui::*;
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 #[derive(Default)]
 pub struct HomeState {
@@ -19,6 +22,26 @@ pub struct HomeState {
     all: bool,
     devices: Option<Devices>,
     screen: ScreenOptions,
+    lan: Lan,
+}
+
+/// The media servers in the network.
+#[derive(Default)]
+struct Lan {
+    servers: Vec<Server>,
+    /// Still waiting for answers.
+    search: Option<Receiver<Server>>,
+    looked: bool,
+    /// The server that is open, and the way to the folder that is shown.
+    open: Option<(Server, Vec<Folder>)>,
+    items: Option<Result<Vec<Item>, String>>,
+    asked: Option<Receiver<Result<Vec<Item>, String>>>,
+}
+
+#[derive(Clone)]
+struct Folder {
+    id: String,
+    name: String,
 }
 
 struct Devices {
@@ -301,6 +324,9 @@ impl App {
                 go = Some((self.home.address.trim().to_string(), true));
             }
         });
+        if self.media_servers(ui) {
+            return self.play_address(go);
+        }
         let streams = self.history.streams.clone();
         if streams.is_empty() {
             ui.add_space(26.0);
@@ -344,11 +370,179 @@ impl App {
                 }
             }
         }
+        self.play_address(go);
+    }
+
+    fn play_address(&mut self, go: Option<(String, bool)>) {
         if let Some((u, queue)) = go {
             let u = if u.contains("://") || Path::new(&u).exists() { u } else { format!("https://{u}") };
             self.home.address.clear();
             if queue { self.enqueue(&[u]) } else { self.open(&[u]) }
         }
+    }
+
+    fn look_for_servers(&mut self) {
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        self.home.lan = Lan { search: Some(rx), looked: true, ..Default::default() };
+        std::thread::spawn(move || {
+            let tx = Mutex::new(tx);
+            crate::upnp::find(&|s| {
+                let _ = tx.lock().send(s);
+                ctx.request_repaint();
+            });
+            // Whoever waits is told that this was all.
+            drop(tx);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Shows a folder of a server. The first one of `way` is the server itself.
+    fn enter(&mut self, s: Server, way: Vec<Folder>) {
+        let (tx, rx) = channel();
+        let (ctx, id) = (self.ctx.clone(), way.last().map_or("0".into(), |f| f.id.clone()));
+        let lan = &mut self.home.lan;
+        lan.items = None;
+        lan.asked = Some(rx);
+        lan.open = Some((s.clone(), way));
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::upnp::browse(&s, &id));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Media servers, or what is on the one that is open. True if it needs the whole page.
+    fn media_servers(&mut self, ui: &mut Ui) -> bool {
+        let p = pal(ui);
+        let lan = &mut self.home.lan;
+        if let Some(r) = &lan.search {
+            loop {
+                match r.try_recv() {
+                    Ok(s) if !lan.servers.contains(&s) => lan.servers.push(s),
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        lan.search = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(r) = lan.asked.as_ref().and_then(|r| r.try_recv().ok()) {
+            (lan.items, lan.asked) = (Some(r), None);
+        }
+        let row = |ui: &mut Ui, salt: &str, icon: &str, a: &str, b: &str, end: &str| -> bool {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if b.is_empty() { 40.0 } else { 48.0 }), Sense::hover());
+            if !ui.is_rect_visible(r) {
+                return false;
+            }
+            let resp = ui.interact(r, Id::unique(("media server", salt)), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, a));
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(r, 10.0, p.hover);
+            }
+            let c = r.left_center() + vec2(20.0, 0.0);
+            put_icon(ui.painter(), c, icon, 18.0, false, p.accent);
+            let up = if b.is_empty() { 0.0 } else { 8.0 };
+            put_text(ui.painter(), r.left_center() + vec2(42.0, -up), Align2::LEFT_CENTER, a, 13.5, 550.0, p.text, r.width() - 130.0);
+            if !b.is_empty() {
+                put_text(ui.painter(), r.left_center() + vec2(42.0, 9.0), Align2::LEFT_CENTER, b, 12.0, 430.0, p.faint, r.width() - 130.0);
+            }
+            put_text(ui.painter(), r.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, end, 12.0, 450.0, p.dim, 80.0);
+            resp.clicked()
+        };
+        let Some((server, way)) = self.home.lan.open.clone() else {
+            let mut look = false;
+            let busy = self.home.lan.search.is_some();
+            if self.home.lan.looked {
+                section(ui, "Media servers in your network", |ui| {
+                    look = !busy && ui.add(icon_button(icons::ARROWS_CLOCKWISE, "Look again").size(16.0)).clicked();
+                });
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let servers = self.home.lan.servers.clone();
+                for s in &servers {
+                    if row(ui, &s.control, icons::HARD_DRIVES, &s.name, "", "") {
+                        self.enter(s.clone(), vec![Folder { id: "0".into(), name: s.name.clone() }]);
+                    }
+                }
+                if servers.is_empty() {
+                    ui.label(text(if busy { "Looking for servers…" } else { "None has answered. Your firewall may keep their answers from this player." }, 12.5, 430.0).color(p.faint));
+                }
+                ui.add_space(8.0);
+            } else {
+                ui.add_space(16.0);
+                look = row(ui, "look", icons::HARD_DRIVES, "Media servers in your network", "Films and music on a NAS, a computer or a phone (UPnP, DLNA)", "");
+            }
+            if look {
+                self.look_for_servers();
+            }
+            return false;
+        };
+        // Inside of a server.
+        ui.add_space(14.0);
+        let items = self.home.lan.items.clone().unwrap_or(Ok(vec![]));
+        let songs: Vec<Item> = items.iter().flatten().filter(|i| i.kind != Kind::Folder).cloned().collect();
+        let mut go: Option<usize> = None;
+        let mut enter: Option<Vec<Folder>> = None;
+        let mut leave = false;
+        ui.horizontal(|ui| {
+            if ui.add(icon_button(icons::ARROW_LEFT, "Back").size(18.0)).clicked() {
+                if way.len() > 1 { enter = Some(way[..way.len() - 1].to_vec()) } else { leave = true }
+            }
+            let names: Vec<&str> = way.iter().map(|f| f.name.as_str()).collect();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !songs.is_empty() && button(ui, icons::PLAY, "Play all", Btn::Normal).clicked() {
+                    go = Some(0);
+                }
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                put_text(ui.painter(), r.left_center(), Align2::LEFT_CENTER, &names.join("  ›  "), 14.0, 600.0, p.text, r.width());
+            });
+        });
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if self.home.lan.asked.is_some() {
+            ui.label(text("Asking the server…", 13.0, 430.0).color(p.faint));
+        }
+        match &items {
+            Err(e) => _ = ui.label(text(e, 13.0, 450.0).color(p.dim)),
+            Ok(v) if v.is_empty() && self.home.lan.asked.is_none() => _ = ui.label(text("Nothing in here.", 13.0, 430.0).color(p.faint)),
+            Ok(v) => {
+                let mut n = 0;
+                for (k, i) in v.iter().enumerate() {
+                    let icon = match i.kind {
+                        Kind::Folder => icons::FOLDER,
+                        Kind::Video => icons::FILM_STRIP,
+                        Kind::Sound => icons::MUSIC_NOTES,
+                    };
+                    let hit = row(ui, &format!("{k} {}", i.id), icon, &i.title, &i.artist, &i.secs.map(clock).unwrap_or_default());
+                    if i.kind == Kind::Folder {
+                        if hit {
+                            enter = Some(way.iter().cloned().chain([Folder { id: i.id.clone(), name: i.title.clone() }]).collect());
+                        }
+                    } else {
+                        if hit {
+                            go = Some(n);
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if leave {
+            self.home.lan.open = None;
+        }
+        if let Some(w) = enter {
+            self.enter(server, w);
+        }
+        if let Some(n) = go {
+            // The rest of the folder follows, as it does with files.
+            let v: Vec<_> = songs.iter().map(Item::entry).collect();
+            let id = v[n].id;
+            self.list.clear();
+            self.list.add(v, None);
+            self.play(id);
+        }
+        true
     }
 
     // ------------------------------------------------------------ discs and devices

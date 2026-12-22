@@ -593,7 +593,8 @@ impl App {
             && self.set.seek_previews
             && !info.network
         {
-            self.thumbs.set_media(&url, vec![], d);
+            let title = self.list.current_entry().map_or(vec![], |e| e.options.iter().filter(|o| o.0 == "title").cloned().collect());
+            self.thumbs.set_media(&url, title, d);
         }
         if let Some(c) = &info.cover {
             self.set_cover(c.clone());

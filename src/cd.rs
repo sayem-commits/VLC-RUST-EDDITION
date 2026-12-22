@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(read_cda(&cda(1, 0, 10)).unwrap().first, 0);
         assert_eq!(read_cda(b"RIFF"), None);
         let disc = Fake { bad: vec![12400], moody: [(12420, 2), (12500, 3)].into(), text: vec![] };
-        let mut i = Input::from_reader("track.wav", Box::new(Sound::new(Box::new(disc), t)), Default::default()).unwrap();
+        let mut i = Input::from_reader("track.wav", None, Box::new(Sound::new(Box::new(disc), t)), Default::default()).unwrap();
         let got = decode(&mut i);
         assert_eq!(got.len(), 200 * SECTOR);
         for (k, s) in got.chunks_exact(4).enumerate() {
@@ -296,7 +296,7 @@ mod tests {
         let get = |k: u8, i: usize| t.get(&(k, i)).map(|s| s.as_str());
         assert_eq!([get(0x80, 0), get(0x80, 1), get(0x80, 2), get(0x80, 3), get(0x80, 4), get(0x80, 5)], [Some("The Album"), Some("One"), Some("A rather long title"), Some("A rather long title"), Some("Café"), None]);
         let disc = Fake { bad: vec![], moody: HashMap::new(), text: b };
-        let mut i = Input::from_reader("track.wav", Box::new(Sound::new(Box::new(disc), Track { number: 2, first: 5, sectors: 3 })), Default::default()).unwrap();
+        let mut i = Input::from_reader("track.wav", None, Box::new(Sound::new(Box::new(disc), Track { number: 2, first: 5, sectors: 3 })), Default::default()).unwrap();
         assert_eq!(decode(&mut i).len(), 3 * SECTOR);
         let tags = crate::ff::dict_items(i.raw().metadata);
         for (k, v) in [("title", "A rather long title"), ("artist", "Somebody"), ("album", "The Album"), ("track", "2")] {

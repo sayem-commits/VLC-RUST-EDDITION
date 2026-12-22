@@ -136,6 +136,8 @@ fn every_format_keeps_every_picture() {
         (VCodec::Vp9, "webm", "webm", ACodec::Opus),
         (VCodec::Av1, "mkv", "matroska", ACodec::Opus),
         (VCodec::Mpeg4, "avi", "avi", ACodec::Mp3),
+        (VCodec::Mpeg4, "avi", "avi", ACodec::Ac3),
+        (VCodec::H264, "avi", "avi", ACodec::Aac),
         (VCodec::Mpeg2, "ts", "mpegts", ACodec::Ac3),
         (VCodec::Wmv, "wmv", "asf", ACodec::Wma),
         (VCodec::ProRes, "mov", "mov", ACodec::Pcm24),

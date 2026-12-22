@@ -195,6 +195,11 @@ impl MediaInfo {
             }
             m.streams.push(s);
         }
+        // The clock of a DVD starts with its first picture.
+        let marks = input.dvd.as_ref().map_or(&[][..], |d| &d.chapters);
+        for (n, c) in marks.iter().enumerate() {
+            m.chapters.push(Chapter { start: *c, end: marks.get(n + 1).copied().unwrap_or(m.duration.unwrap_or(*c)), title: format!("Chapter {}", n + 1) });
+        }
         let ch = if raw.chapters.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(raw.chapters, raw.nb_chapters as usize) } };
         for (n, c) in ch.iter().map(|c| unsafe { &**c }).enumerate() {
             let t = ff::dict_items(c.metadata).into_iter().find(|(k, _)| k.eq_ignore_ascii_case("title")).map(|x| x.1);

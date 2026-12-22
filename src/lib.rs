@@ -14,6 +14,7 @@ pub mod remote;
 pub mod settings;
 pub mod still;
 pub mod subtitle;
+pub mod upnp;
 pub mod video;
 #[cfg(windows)]
 pub mod win;

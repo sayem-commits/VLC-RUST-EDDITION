@@ -129,7 +129,8 @@ fn main() {
         1 => log::LevelFilter::Info,
         _ => log::LevelFilter::Debug,
     });
-    let mut set = Settings::load();
+    let loaded = Settings::load();
+    let mut set = loaded.clone();
     if set.single_instance && !a.new_window {
         let mut files = a.files.clone();
         if a.enqueue && !files.is_empty() {
@@ -155,7 +156,7 @@ fn main() {
     }
     let history = History::load();
     let icon = vlcr::app::icon(256);
-    let mut view = egui::ViewportBuilder::default()
+    let view = egui::ViewportBuilder::default()
         .with_title("VLC Rust Edition")
         .with_app_id("vlc-rust")
         .with_icon(egui::IconData { rgba: icon, width: 256, height: 256 })
@@ -163,13 +164,8 @@ fn main() {
         .with_min_inner_size(MIN_SIZE)
         .with_maximized(history.maximized)
         .with_fullscreen(a.fullscreen)
+        .with_decorations(set.system_title_bar)
         .with_drag_and_drop(true);
-    if cfg!(target_os = "macos") && !set.system_title_bar {
-        // Keeps the three round buttons, over our own content.
-        view = view.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
-    } else {
-        view = view.with_decorations(set.system_title_bar);
-    }
     let mut options = eframe::NativeOptions { viewport: view, ..Default::default() };
     options.glow_options.vsync = set.vsync;
     options.centered = true;
@@ -178,7 +174,9 @@ fn main() {
         options,
         Box::new(move |cc| {
             let gl = cc.gl.clone().ok_or("no OpenGL")?;
+            let started = set.clone();
             let mut app = App::new(&cc.egui_ctx, gl, set, history);
+            app.options = Some((loaded, started));
             if app.set.single_instance {
                 let c = cc.egui_ctx.clone();
                 app.others = instance::listen(move || c.request_repaint());

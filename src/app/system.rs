@@ -24,7 +24,7 @@ pub struct Ask {
 }
 
 /// Runs `f` and calls `done` with its result from another thread.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn wait_for<F: std::future::Future + Send + 'static>(f: F, done: impl FnOnce(F::Output) + Send + 'static) {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake};
@@ -50,7 +50,7 @@ fn wait_for<F: std::future::Future + Send + 'static>(f: F, done: impl FnOnce(F::
 /// Tells the user why the program cannot start. There is no window yet to say it in.
 pub fn alert(text: &str) {
     eprintln!("vlc-rust: {text}");
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VLC Rust Edition").set_description(text).show();
 }
 
@@ -69,7 +69,7 @@ pub fn use_console() {
 
 /// Shows the system's own file dialog. False if there is none, so that ours has to do.
 pub fn native_dialog(ask: &Ask, tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send + 'static) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     {
         let mut d = rfd::AsyncFileDialog::new().set_title(ask.title).set_directory(&ask.dir);
         if !ask.ext.is_empty() {
@@ -94,7 +94,7 @@ pub fn native_dialog(ask: &Ask, tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send
         }
         true
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("KDE"));
         let (z, k) = (find_program("zenity"), find_program("kdialog"));
@@ -124,7 +124,8 @@ pub fn native_dialog(ask: &Ask, tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send
             match ask.mode {
                 Mode::Files => c.args(["--multiple", "--separator", "\n"]),
                 Mode::Folder => c.arg("--directory"),
-                Mode::Save => c.arg("--save"),
+                // Old versions only ask before they replace a file if they are told to.
+                Mode::Save => c.args(["--save", "--confirm-overwrite"]),
             };
             if ask.mode != Mode::Folder && !pats.is_empty() {
                 c.arg(format!("--file-filter={} | {pats} {}", ask.what, pats.to_uppercase())).arg("--file-filter=All files | *");
@@ -140,7 +141,7 @@ pub fn native_dialog(ask: &Ask, tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send
     }
 }
 
-#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 fn find_program(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()))
 }
@@ -158,13 +159,7 @@ impl Awake {
         }
         #[allow(unused_mut)]
         let mut cmd: Option<Command> = None;
-        #[cfg(target_os = "macos")]
-        {
-            let mut c = Command::new("caffeinate");
-            c.args(["-d", "-i", "-w", &std::process::id().to_string()]).stdin(Stdio::null());
-            cmd = Some(c);
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(unix)]
         if let Some(p) = find_program("systemd-inhibit") {
             let mut c = Command::new(p);
             // `cat` ends as soon as our end of the pipe is gone, even after a crash.
@@ -188,9 +183,6 @@ impl Drop for Awake {
         }
         if let Some(c) = &mut self.child {
             drop(c.stdin.take());
-            if cfg!(target_os = "macos") {
-                let _ = c.kill();
-            }
             let _ = c.wait();
         }
     }
@@ -219,9 +211,6 @@ pub fn show_in_folder(p: &Path) {
     if cfg!(windows) {
         c = Command::new("explorer");
         c.arg(format!("/select,{}", p.display()));
-    } else if cfg!(target_os = "macos") {
-        c = Command::new("open");
-        c.arg("-R").arg(p);
     } else {
         c = Command::new("xdg-open");
         c.arg(p.parent().unwrap_or(p));
@@ -244,8 +233,7 @@ pub fn volumes() -> Vec<(String, PathBuf)> {
         return v;
     }
     let user = std::env::var("USER").unwrap_or_default();
-    let roots = if cfg!(target_os = "macos") { vec![PathBuf::from("/Volumes")] } else { vec![PathBuf::from("/media").join(&user), PathBuf::from("/run/media").join(&user), "/mnt".into()] };
-    for r in roots {
+    for r in [PathBuf::from("/media").join(&user), PathBuf::from("/run/media").join(&user), "/mnt".into()] {
         for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
             if e.path().is_dir() {
                 v.push((e.file_name().to_string_lossy().into_owned(), e.path()));

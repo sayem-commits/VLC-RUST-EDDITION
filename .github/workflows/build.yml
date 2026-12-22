@@ -1,5 +1,5 @@
-# Tests the program and makes the downloads. Every run offers them under "Artifacts".
-# Pushing a tag like v0.1.0 also publishes them as a release.
+# Tests the program on Windows and makes the downloads: an installer and an archive. Every run
+# offers them under "Artifacts". Pushing a tag like v0.1.0 also publishes them as a release.
 name: Build
 
 on:
@@ -19,91 +19,26 @@ env:
   # The FFmpeg that is packed with the program (LGPL, shared libraries). A fixed build, so that the
   # same source always gives the same program. The project keeps the last build of a month for two years.
   FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45
-  FFMPEG_NAME: ffmpeg-n8.1.3-1018-g945159fc5b
+  FFMPEG_NAME: ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1
 
 jobs:
-  test:
-    name: Tests
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libasound2-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev
-          # Draws without a screen. Tests that need it pass unchecked if it is missing.
-          sudo apt-get install -y --no-install-recommends libosmesa6 || true
-      - uses: Swatinem/rust-cache@v2
-      - name: Test
-        shell: bash
-        run: ./.github/ci.sh cargo test --locked -- --test-threads=1
-
-  linux:
-    name: Linux x64
-    # The oldest system there is a runner for, so that the program runs on as many as possible.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libasound2-dev dpkg-dev patchelf \
-            xvfb libgl1-mesa-dri
-      - name: Fetch FFmpeg
-        run: |
-          curl -fsSL --retry 5 "$FFMPEG_URL/$FFMPEG_NAME-linux64-lgpl-shared-8.1.tar.xz" | tar -xJ
-          mv "$FFMPEG_NAME-linux64-lgpl-shared-8.1" ffmpeg
-          echo "FFMPEG_DIR=$PWD/ffmpeg" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        shell: bash
-        env:
-          RUSTFLAGS: -C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib:$ORIGIN/../lib/vlc-rust
-        run: ./.github/ci.sh cargo build --release --locked --bin vlc-rust
-      - name: Package
-        shell: bash
-        run: ./.github/ci.sh packaging/linux/package.sh
-      - name: Install it and play something
-        shell: bash
-        run: |
-          LD_LIBRARY_PATH=$FFMPEG_DIR/lib $FFMPEG_DIR/bin/ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=30:duration=3 \
-            -f lavfi -i sine=duration=3 -c:v libvpx -c:a libopus /tmp/clip.webm
-          unset FFMPEG_DIR
-          ./.github/ci.sh sudo apt-get install -y ./dist/*.deb
-          ./.github/ci.sh vlc-rust --version
-          ./.github/ci.sh timeout 60 xvfb-run -a vlc-rust -v --play-and-exit /tmp/clip.webm
-      - uses: actions/upload-artifact@v7
-        with:
-          path: dist/*.deb
-          archive: false
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          path: dist/*.tar.xz
-          archive: false
-          if-no-files-found: error
-
   windows:
     name: Windows x64
     runs-on: windows-2025
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Fetch FFmpeg
         shell: bash
-        run: |
-          curl -fsSL --retry 5 -o ffmpeg.zip "$FFMPEG_URL/$FFMPEG_NAME-win64-lgpl-shared-8.1.zip"
-          7z x -y ffmpeg.zip > /dev/null
-          mv "$FFMPEG_NAME-win64-lgpl-shared-8.1" ffmpeg
-          echo "FFMPEG_DIR=$(cygpath -m "$PWD/ffmpeg")" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+        run: ./.github/ffmpeg.sh
       - uses: Swatinem/rust-cache@v2
       - name: Build
         shell: bash
         run: ./.github/ci.sh cargo build --release --locked --bin vlc-rust
       - name: Package
         shell: bash
-        run: ./.github/ci.sh packaging/windows/package.sh
+        run: ./.github/ci.sh packaging/package.sh
       - name: Install it and run it
         shell: pwsh
         run: |
@@ -122,51 +57,49 @@ jobs:
           path: dist/*.zip
           archive: false
           if-no-files-found: error
-
-  macos:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: arm64, runner: macos-26 }
-          - { arch: x64, runner: macos-15-intel }
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install libraries
-        run: brew install ffmpeg pkg-config dylibbundler
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        shell: bash
-        run: ./.github/ci.sh cargo build --release --locked --bin vlc-rust
-      - name: Package
-        shell: bash
-        run: ./.github/ci.sh packaging/macos/package.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          path: dist/*.zip
-          archive: false
-          if-no-files-found: error
-
-  release:
-    name: Release
-    # A Mac is not always to be had. The release does without its download then.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' }}
-    needs: [test, linux, windows, macos]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --title "VLC Rust Edition ${GITHUB_REF_NAME#v}" --generate-notes
-          find dist -type f -exec gh release upload "$GITHUB_REF_NAME" --clobber {} +
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*-setup.exe dist/*.zip
+
+  test:
+    name: Tests
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch FFmpeg
+        shell: bash
+        run: ./.github/ffmpeg.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        shell: bash
+        run: ./.github/ci.sh cargo test --locked --no-fail-fast -- --test-threads=1
+
+  try-windows:
+    name: Try on Windows
+    needs: windows
+    runs-on: windows-2025
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Fetch FFmpeg
+        shell: bash
+        run: ./.github/ffmpeg.sh
+      - name: Use it
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          Start-Process -Wait (Get-ChildItem dist -Recurse -Filter *-setup.exe | Select-Object -First 1).FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          .\.github\try\windows.ps1 -Out "$env:RUNNER_TEMP\out"
+      - name: Send
+        if: always()
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: .github/try/send.sh "$(cygpath -u "$RUNNER_TEMP")/out" windows

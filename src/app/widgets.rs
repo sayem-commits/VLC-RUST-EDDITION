@@ -518,18 +518,35 @@ pub fn row(ui: &mut Ui, title: &str, about: &str, control: impl FnOnce(&mut Ui))
     let p = pal(ui);
     ui.push_id(title, |ui| {
         let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.set_min_height(if about.is_empty() { 44.0 } else { 54.0 });
+        let id = ui.scope_id().with("left");
+        let title = WidgetText::from(super::theme::text(title, 13.5, 500.0).color(p.text));
+        let about = WidgetText::from(super::theme::text(about, 12.0, 400.0).color(p.faint));
+        let texts = |ui: &Ui, w: f32| {
+            let t = title.clone().into_galley(ui, Some(TextWrapMode::Truncate), w, TextStyle::Body);
+            let a = (!about.is_empty()).then(|| about.clone().into_galley(ui, Some(TextWrapMode::Wrap), w, TextStyle::Body));
+            let h = t.size().y + a.as_ref().map_or(0.0, |a| 2.0 + a.size().y);
+            (t, a, h)
+        };
+        // How much room the control leaves is only known from the last time it was drawn.
+        let last = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(w * 0.6);
+        let high = texts(ui, last).2 + if about.is_empty() { 27.0 } else { 20.0 };
+        ui.allocate_ui_with_layout(vec2(w, high), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_height(high);
             control(ui);
             ui.add_space(8.0);
             let left = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(left, 17.0), Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(Label::new(super::theme::text(title, 13.5, 500.0).color(p.text)).truncate());
-                if !about.is_empty() {
-                    ui.add(Label::new(super::theme::text(about, 12.0, 400.0).color(p.faint)).wrap());
-                }
-            });
+            if (left - last).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, left));
+                ui.ctx().request_repaint();
+            }
+            let (t, a, h) = texts(ui, left);
+            let (r, resp) = ui.allocate_exact_size(vec2(left, h), Sense::hover());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, t.text()));
+            let below = r.top() + t.size().y + 2.0;
+            ui.painter().galley(r.min, t, p.text);
+            if let Some(a) = a {
+                ui.painter().galley(pos2(r.left(), below), a, p.faint);
+            }
         });
     });
 }

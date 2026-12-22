@@ -3,7 +3,7 @@
 use super::history::{Played, ago};
 use super::theme::{Palette, pal, text};
 use super::widgets::*;
-use super::window::{BAR, TRAFFIC};
+use super::window::BAR;
 use super::{Action, App, Page, icons};
 use crate::engine::info::name_from_url;
 use crate::playlist::{is_audio, path_from_url};
@@ -89,7 +89,7 @@ impl App {
         let d = ui.interact(bar, ui.scope_id().with("side bar"), Sense::click_and_drag());
         self.drag_window(&d);
         let narrow = r.width() < 120.0;
-        let logo = pos2(r.left() + if narrow { r.width() / 2.0 } else { 28.0 }, bar.center().y + if TRAFFIC > 0.0 { 34.0 } else { 4.0 });
+        let logo = pos2(r.left() + if narrow { r.width() / 2.0 } else { 28.0 }, bar.center().y + 4.0);
         cone(ui.painter(), logo, 22.0);
         if !narrow {
             put_text(ui.painter(), logo + vec2(20.0, 0.0), Align2::LEFT_CENTER, "VLC Rust", 15.5, 700.0, p.text, r.width() - 60.0);

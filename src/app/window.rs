@@ -14,8 +14,6 @@ pub struct Restore {
 }
 
 pub const BAR: f32 = 44.0;
-/// Room for the window buttons that macOS draws by itself.
-pub const TRAFFIC: f32 = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
 
 impl App {
     pub fn is_fullscreen(&self) -> bool {
@@ -68,7 +66,7 @@ impl App {
     pub fn leave_mini(&mut self) {
         let Some(r) = self.mini.take() else { return };
         self.ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(super::MIN_SIZE.into()));
-        self.ctx.send_viewport_cmd(ViewportCommand::Decorations(self.set.system_title_bar || cfg!(target_os = "macos")));
+        self.ctx.send_viewport_cmd(ViewportCommand::Decorations(self.set.system_title_bar));
         self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size));
         if let Some(p) = r.pos {
             self.ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
@@ -86,7 +84,7 @@ impl App {
     /// Lets the edges of a window without a system frame resize it.
     pub fn window_edges(&mut self) {
         let ctx = self.ctx.clone();
-        if !self.own_frame() || cfg!(target_os = "macos") || ctx.input(|i| i.viewport().maximized == Some(true)) {
+        if !self.own_frame() || ctx.input(|i| i.viewport().maximized == Some(true)) {
             return;
         }
         let r = ctx.viewport_rect();
@@ -133,7 +131,7 @@ impl App {
 
     /// Minimise, maximise and close, at the top right of `bar`. Returns the space they take.
     pub fn window_buttons(&mut self, ui: &mut Ui, bar: Rect) -> f32 {
-        if !self.own_frame() || cfg!(target_os = "macos") {
+        if !self.own_frame() {
             return 0.0;
         }
         let max = self.ctx.input(|i| i.viewport().maximized == Some(true));

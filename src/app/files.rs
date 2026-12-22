@@ -430,6 +430,19 @@ impl Browser {
     pub fn footer(&mut self, ui: &mut Ui) -> Option<Outcome> {
         let ask = self.ask.clone()?;
         let mut out = None;
+        // The file that would be written, with the usual ending if none was given.
+        let mut target = self.dir.join(self.name.trim());
+        if target.extension().is_none()
+            && let Some(e) = ask.ext.first()
+        {
+            target.set_extension(e);
+        }
+        let taken = ask.mode == Mode::Save && !self.name.trim().is_empty() && target.exists();
+        if taken {
+            ui.add_space(8.0);
+            let n = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            ui.label(text(format!("“{n}” is already there. Saving replaces it."), 12.5, 450.0).color(super::theme::DANGER));
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ask.mode == Mode::Save {
@@ -442,13 +455,13 @@ impl Browser {
                 let (l, ok) = match ask.mode {
                     Mode::Files => ("Open", !self.chosen.is_empty()),
                     Mode::Folder => ("Choose this folder", true),
-                    Mode::Save => ("Save", !self.name.trim().is_empty()),
+                    Mode::Save => (if taken { "Replace" } else { "Save" }, !self.name.trim().is_empty() && !target.is_dir()),
                 };
                 if button_opt(ui, "", l, Btn::Primary, ok).clicked() || ok && ask.mode != Mode::Folder && ui.input(|i| i.key_pressed(Key::Enter)) {
                     out = Some(Outcome::Open(match ask.mode {
                         Mode::Files => self.chosen.clone(),
                         Mode::Folder => vec![self.dir.clone()],
-                        Mode::Save => vec![self.dir.join(self.name.trim())],
+                        Mode::Save => vec![target.clone()],
                     }));
                 }
                 if button(ui, "", "Cancel", Btn::Quiet).clicked() {

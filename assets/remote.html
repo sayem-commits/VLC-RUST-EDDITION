@@ -32,7 +32,7 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent); out
 .b.play svg { width:32px; }
 .b.on { color:var(--accent); }
 .vol { display:flex; align-items:center; gap:10px; background:var(--card); border-radius:14px; padding:4px 14px; }
-.vol span { width:48px; text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
+.vol span { flex:none; width:54px; white-space:nowrap; text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
 nav { display:flex; gap:6px; margin:20px 0 10px; }
 nav button { flex:1; padding:10px; background:var(--card); color:var(--dim); }
 nav button[aria-selected=true] { background:var(--up); color:var(--text); font-weight:600; }
@@ -41,6 +41,7 @@ li button { width:100%; text-align:left; padding:11px 12px; display:flex; gap:10
 li button:active { background:var(--hot); }
 li span:first-of-type { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 li small { color:var(--faint); }
+li svg { width:20px; flex:none; fill:var(--accent); }
 li .on { color:var(--accent); font-weight:600; }
 .none { color:var(--faint); padding:14px; text-align:center; }
 #off { position:fixed; inset:auto 0 0; padding:12px; background:#7a1f1f; text-align:center; display:none; }
@@ -94,7 +95,7 @@ function show(s) {
   if (a !== art) { art = a; const i = new Image(), u = '/art?'+a; $('art').className = 'art'; $('art').style.backgroundImage = ''; if (a !== null) { i.onload = () => { if (art === a) { $('art').className = 'art pic'; $('art').style.backgroundImage = 'url('+u+')'; } }; i.src = u; } }
   if (tab === 'q' && s.currentplid !== plid) { plid = s.currentplid; list(); }
 }
-function line(name, hint, on, f) { const l = document.createElement('li'), b = document.createElement('button'), s = document.createElement('span'), h = document.createElement('small'); s.textContent = name; if (on) s.className = 'on'; h.textContent = hint; b.append(s, h); b.onclick = f; l.append(b); $('list').append(l); }
+function line(name, hint, on, f, folder) { const l = document.createElement('li'), b = document.createElement('button'), s = document.createElement('span'), h = document.createElement('small'); s.textContent = name; if (on) s.className = 'on'; h.textContent = hint; b.append(s, h); if (folder) b.insertAdjacentHTML('afterbegin', '<svg viewBox="0 0 24 24"><path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h5l2 2.5h8A1.5 1.5 0 0 1 21 8v10.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg>'); b.onclick = f; l.append(b); $('list').append(l); }
 function none(t) { const l = document.createElement('li'); l.className = 'none'; l.textContent = t; $('list').append(l); }
 async function list() {
   if (tab === 'q') {
@@ -104,7 +105,7 @@ async function list() {
     if (!v.length) none('The queue is empty');
   } else {
     const d = await get('/requests/browse.json?uri='+encodeURIComponent(dir)); if (tab !== 'f') return; $('list').textContent = '';
-    for (const e of d.element) line((e.type === 'dir' ? '📁 ' : '')+e.name, '', false, () => { if (e.type === 'dir') { dir = e.uri; list(); scrollTo({top:$('list').offsetTop-80}); } else cmd('in_play&input='+encodeURIComponent(e.uri)); });
+    for (const e of d.element) line(e.name, '', false, () => { if (e.type === 'dir') { dir = e.uri; list(); scrollTo({top:$('list').offsetTop-80}); } else cmd('in_play&input='+encodeURIComponent(e.uri)); }, e.type === 'dir');
   }
 }
 document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => cmd(b.dataset.c));

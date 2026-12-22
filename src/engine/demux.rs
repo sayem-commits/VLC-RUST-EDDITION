@@ -328,8 +328,6 @@ pub fn hw_order(set: &Settings) -> Vec<String> {
     let have = ff::hw_device_types();
     let want: &[&str] = if cfg!(windows) {
         &["d3d11va", "dxva2", "cuda"]
-    } else if cfg!(target_os = "macos") {
-        &["videotoolbox"]
     } else {
         &["vaapi", "cuda", "vdpau", "vulkan"]
     };

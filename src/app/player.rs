@@ -2,7 +2,7 @@
 
 use super::theme::{DANGER, Palette, text};
 use super::widgets::*;
-use super::window::{BAR, TRAFFIC};
+use super::window::BAR;
 use super::{ASPECTS, Action, App, CROPS, Page, Panel, icons};
 use crate::engine::{Kind, State};
 use crate::engine::info::codec_label;
@@ -330,8 +330,7 @@ impl App {
         self.drag_window(&r);
         let right = if self.panel.is_none() { self.window_buttons(ui, bar) } else { 0.0 };
         let small = self.mini.is_some();
-        let left = if self.is_fullscreen() { 0.0 } else { TRAFFIC };
-        let mut c = ui.new_child(UiBuilder::new().id_salt("top").max_rect(Rect::from_min_max(bar.min + vec2(8.0 + left, 0.0), bar.max - vec2(right + 8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let mut c = ui.new_child(UiBuilder::new().id_salt("top").max_rect(Rect::from_min_max(bar.min + vec2(8.0, 0.0), bar.max - vec2(right + 8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
         if small {
             if c.add(icon_button(icons::ARROWS_OUT, "Back to the large window").size(17.0)).clicked() {
                 self.leave_mini();

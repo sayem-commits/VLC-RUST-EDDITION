@@ -1,4 +1,5 @@
 //! The whole interface on a screen in memory, driven by made-up mouse and keyboard events.
+#![allow(dead_code)]
 
 use super::screen::Screen;
 use eframe::egui_glow::Painter;
@@ -167,14 +168,12 @@ impl Desk {
         self.events.push(Event::Text(s.into()));
         self.frames(2);
     }
-    #[allow(dead_code)]
     pub fn paste(&mut self, s: &str) {
         self.events.push(Event::Paste(s.into()));
         self.frames(2);
     }
 
     /// Saves what is on the screen, if the variable UI_SHOTS names a folder.
-    #[allow(dead_code)]
     pub fn shot(&mut self, name: &str) {
         if let Some(d) = std::env::var_os("UI_SHOTS") {
             self.save(&Path::new(&d).join(format!("{name}.png")));

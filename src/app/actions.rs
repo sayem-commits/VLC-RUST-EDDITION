@@ -171,7 +171,7 @@ pub fn write(m: Modifiers, k: Key) -> String {
 pub fn pretty(s: &str) -> String {
     let Some((m, k)) = parse(s) else { return s.to_string() };
     let mut v = vec![];
-    for (on, n) in [(m.command, if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }), (m.alt, "Alt"), (m.shift, "Shift")] {
+    for (on, n) in [(m.command, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift")] {
         if on {
             v.push(n.to_string());
         }

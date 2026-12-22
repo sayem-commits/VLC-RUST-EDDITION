@@ -208,6 +208,8 @@ pub struct App {
     pub others: Option<Receiver<Vec<String>>>,
     /// Subtitles named on the command line, for the first video.
     pub first_subtitles: Option<String>,
+    /// The settings before and after the options of the command line were applied.
+    pub options: Option<(Settings, Settings)>,
 }
 
 pub const MIN_SIZE: [f32; 2] = [480.0, 320.0];
@@ -308,6 +310,7 @@ impl App {
             remote_since: Instant::now(),
             others: None,
             first_subtitles: None,
+            options: None,
             set,
         }
     }
@@ -657,6 +660,13 @@ impl App {
         }
     }
 
+    fn save_settings(&self) {
+        match &self.options {
+            Some((loaded, started)) => self.set.without_options(loaded, started).save(),
+            None => self.set.save(),
+        }
+    }
+
     /// Writes everything down before the program ends.
     pub fn shutdown(&mut self) {
         let v = self.ctx.input(|i| (i.viewport().inner_rect.map(|r| r.size()), i.viewport().maximized == Some(true)));
@@ -669,7 +679,7 @@ impl App {
         }
         if !self.offline {
             self.history.save();
-            self.set.save();
+            self.save_settings();
         }
         self.awake = None;
     }
@@ -726,7 +736,7 @@ impl App {
         if self.save_at.is_some_and(|t| t <= Instant::now()) {
             self.save_at = None;
             if !self.offline {
-                self.set.save();
+                self.save_settings();
             }
         }
         if self.history.dirty && self.remembered.elapsed() > Duration::from_secs(1) && !self.offline {

@@ -2,7 +2,7 @@
 //!
 //! `ui OUT WxH SCALE [COMMAND...]` with commands such as `open:FILE`, `wait:1.5`, `key:Ctrl+K`,
 //! `click:X,Y`, `move:X,Y`, `menu:X,Y`, `drag:X,Y,X,Y`, `wheel:2`, `text:abc`, `act:Preferences`,
-//! `set:JSON` and `shot:NAME`.
+//! `set:JSON`, `online` (saves settings and starts the remote control) and `shot:NAME`.
 
 #[path = "../tests/common/desk.rs"]
 mod desk;
@@ -53,6 +53,7 @@ fn main() {
                 d.drag(pos2(n[0], n[1]), pos2(n[2], n[3]));
             }
             "wheel" => d.wheel(v.parse().unwrap()),
+            "online" => d.app.offline = false,
             "set" => {
                 let mut j = serde_json::to_value(&d.app.set).unwrap();
                 fn merge(a: &mut serde_json::Value, b: serde_json::Value) {

@@ -3,7 +3,7 @@ name = "vlc-rust-edition"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A fast, modern media player written in Rust, with the feature set of VLC"
+description = "A fast, modern media player for Windows written in Rust, with the feature set of VLC"
 repository = "https://github.com/sayem-commits/VLC-RUST-EDDITION"
 readme = "README.md"
 publish = false
@@ -24,7 +24,7 @@ egui = { version = "0.38.1", default-features = false }
 egui_glow = { version = "0.38.1", default-features = false }
 # Decoding, demuxing, filtering and encoding.
 ffmpeg-sys-next = "9.1.1"
-# Audio output (WASAPI / CoreAudio / ALSA).
+# Audio output (WASAPI).
 cpal = "0.18"
 # Subtitle rendering: shaping, glyph outlines and a CPU rasteriser.
 harfrust = "0.15"
@@ -43,7 +43,7 @@ libc = "0.2"
 # Subtitles in legacy encodings.
 encoding_rs = "0.8"
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
 rfd = "0.17"
 
 [dev-dependencies]

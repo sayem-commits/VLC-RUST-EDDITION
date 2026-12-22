@@ -392,10 +392,11 @@ mod tests {
 
     #[test]
     fn names_from_addresses() {
-        assert_eq!(name_from_url("/a/b/My Film.mkv"), "My Film.mkv");
-        assert_eq!(name_from_url("C:\\Videos\\x.mp4"), "x.mp4");
-        assert_eq!(name_from_url("https://h.org/p/One%20Two.mp4?token=1#t"), "One Two.mp4");
-        assert_eq!(name_from_url("/odd/100%zz.mp4"), "100%zz.mp4");
+        assert_eq!(name_from_url("/a/b/My Film.mkv"), "My Film");
+        assert_eq!(name_from_url("C:\\Videos\\x.mp4"), "x");
+        assert_eq!(name_from_url("https://h.org/p/One%20Two.mp4?token=1#t"), "One Two");
+        assert_eq!(name_from_url("/odd/100%zz.mp4"), "100%zz");
+        assert_eq!(name_from_url("/a/Vol. 2.5"), "Vol. 2.5");
         assert_eq!(name_from_url("https://h.org/"), "h.org");
     }
 

@@ -390,8 +390,6 @@ pub fn config_dir() -> PathBuf {
     }
     if cfg!(windows) {
         env_dir("APPDATA").unwrap_or_else(home).join(APP)
-    } else if cfg!(target_os = "macos") {
-        home().join("Library/Application Support").join(APP)
     } else {
         env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join(APP)
     }
@@ -403,8 +401,6 @@ pub fn cache_dir() -> PathBuf {
     }
     if cfg!(windows) {
         env_dir("LOCALAPPDATA").unwrap_or_else(home).join(APP).join("cache")
-    } else if cfg!(target_os = "macos") {
-        home().join("Library/Caches").join(APP)
     } else {
         env_dir("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache")).join(APP)
     }
@@ -413,7 +409,7 @@ pub fn cache_dir() -> PathBuf {
 /// A user folder such as Pictures, honouring the desktop's own setting on Linux.
 pub fn user_dir(kind: &str) -> PathBuf {
     let h = home();
-    if cfg!(all(unix, not(target_os = "macos"))) {
+    if cfg!(unix) {
         let key = format!("XDG_{}_DIR=", kind.to_uppercase());
         let cfg = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| h.join(".config")).join("user-dirs.dirs");
         if let Ok(t) = std::fs::read_to_string(cfg)
@@ -423,7 +419,6 @@ pub fn user_dir(kind: &str) -> PathBuf {
         }
     }
     let name = match kind {
-        "videos" if cfg!(target_os = "macos") => "Movies",
         "videos" => "Videos",
         "music" => "Music",
         "pictures" => "Pictures",
@@ -475,6 +470,19 @@ impl Settings {
     pub fn save(&self) {
         save_json("settings.json", self);
     }
+    /// These settings without what the command line asked for this one time. `loaded` is what was
+    /// saved before, `started` the same with the options applied. What was changed since stays.
+    pub fn without_options(&self, loaded: &Settings, started: &Settings) -> Settings {
+        let Ok([mut now, old, first]) = [self, loaded, started].map(serde_json::to_value).into_iter().collect::<Result<Vec<_>, _>>().map(|v| <[_; 3]>::try_from(v).unwrap()) else {
+            return self.clone();
+        };
+        for (k, v) in now.as_object_mut().into_iter().flatten() {
+            if first[k] != old[k] && *v == first[k] {
+                *v = old[k].clone();
+            }
+        }
+        serde_json::from_value(now).unwrap_or_else(|_| self.clone())
+    }
     pub fn snapshot_folder(&self) -> PathBuf {
         self.snapshot_dir.clone().unwrap_or_else(|| user_dir("pictures"))
     }
@@ -486,6 +494,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_not_kept() {
+        let old = Settings { volume: 0.4, shuffle: true, ..Default::default() };
+        let first = Settings { volume: 1.0, quit_at_end: true, ..old.clone() };
+        // The user leaves the volume alone, but turns on repeat and hardware decoding off.
+        let now = Settings { repeat: Repeat::All, hw_decoding: false, ..first.clone() };
+        let kept = now.without_options(&old, &first);
+        assert_eq!(kept, Settings { repeat: Repeat::All, hw_decoding: false, ..old.clone() });
+        let now = Settings { volume: 0.7, ..first.clone() };
+        assert_eq!(now.without_options(&old, &first).volume, 0.7);
+    }
 
     #[test]
     fn unknown_and_missing_fields_are_tolerated() {

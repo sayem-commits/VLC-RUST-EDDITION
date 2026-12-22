@@ -205,3 +205,61 @@ fn subtitles_from_the_internet() {
     let e = online::search("the key", "x", "", None).unwrap_err();
     assert!(e.starts_with("The server cannot be reached"), "{e}");
 }
+
+/// Gives out files. What is asked for comes along.
+fn files(all: Vec<(&'static str, Vec<u8>)>) -> (u16, Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut r = BufReader::new(c);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && r.read_line(&mut head).unwrap_or(0) > 0 {}
+            let path = head.split(' ').nth(1).unwrap_or("").to_string();
+            let found = all.iter().find(|f| f.0 == path);
+            let data = found.map_or(vec![], |f| if f.0.contains("list") { String::from_utf8_lossy(&f.1).replace("PORT", &port.to_string()).into_bytes() } else { f.1.clone() });
+            let _ = tx.send(path);
+            let _ = write!(r.get_mut(), "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", if found.is_some() { 200 } else { 404 }, data.len());
+            let _ = r.get_mut().write_all(&data);
+        }
+    });
+    (port, rx)
+}
+
+#[test]
+fn lists_from_a_server_fill_the_queue() {
+    let _g = alone();
+    let song = std::fs::read(make("song.wav", &Spec { video: None, secs: 20.0, ..Default::default() })).unwrap();
+    let feed = r#"<rss><channel><title>Talk</title><item><title>Newest</title><enclosure url="http://127.0.0.1:PORT/new.wav"/></item><item><title>Oldest</title><enclosure url="http://127.0.0.1:PORT/old.wav"/></item></channel></rss>"#;
+    let (port, asked) = files(vec![("/list.pls", b"[playlist]\nFile1=http://127.0.0.1:PORT/live\nTitle1=The Station\n".to_vec()), ("/live", song.clone()), ("/list", feed.into()), ("/new.wav", song.clone()), ("/old.wav", song), ("/page", b"<html>nothing</html>".to_vec())]);
+    let at = |p: &str| format!("http://127.0.0.1:{port}{p}");
+    let Some(mut d) = Desk::open(640, 360, 1.0, settings("lists"), History::default()) else { return };
+    d.app.open(&[at("/list.pls")]);
+    d.until("the station plays", |a| a.player.position() > 0.2);
+    let names = |d: &Desk| d.app.list.items.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&d), ["The Station"]);
+    d.app.open(&[at("/list")]);
+    d.until("the podcast plays", |a| a.current_url() == Some(at("/new.wav")) && a.player.position() > 0.2);
+    assert_eq!(names(&d), ["Newest", "Oldest"]);
+    // Only the lists themselves are worth coming back to.
+    assert_eq!(d.app.history.streams, [at("/list"), at("/list.pls")]);
+    d.app.open(&[at("/page")]);
+    d.until("the page is refused", |a| a.error.is_some());
+    assert!(d.app.fetching.is_none());
+    drop(asked);
+}
+
+#[test]
+fn a_newer_version_is_noticed() {
+    let _g = alone();
+    let reply = |v: &str| (200, format!("{{\"tag_name\":\"{v}\",\"html_url\":\"x\"}}"));
+    let (port, _asked) = server(vec![reply("v99.0.1"), reply("v0.0.9"), reply(concat!("v", env!("CARGO_PKG_VERSION"))), (404, "{}".into()), reply("soon")]);
+    // No other thread of this program looks at it at the same time.
+    unsafe { std::env::set_var("VLC_RUST_RELEASES", format!("http://127.0.0.1:{port}/")) };
+    assert_eq!(online::newer_version(), Ok(Some("99.0.1".into())));
+    for _ in 0..3 {
+        assert_eq!(online::newer_version(), Ok(None));
+    }
+    assert!(online::newer_version().unwrap_err().contains("unexpected"));
+}

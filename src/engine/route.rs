@@ -2,6 +2,7 @@
 
 use crate::audio::dsp::{DspParams, EqCoefs, db_to_lin};
 use crate::audio::{Output, Request, Sink};
+use crate::ff::Coded;
 use crate::settings::{AudioFx, Settings};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -16,8 +17,21 @@ struct St {
     req: Option<Request>,
     settings: Arc<Settings>,
     speed: f64,
-    /// What the user has been told about the device already.
-    told: Option<String>,
+    /// What the user has been told about the device already, and about sound for a receiver.
+    told: [Option<String>; 2],
+}
+
+/// The form of the sound that is to be played.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub rate: u32,
+    pub channels: usize,
+    /// A bit for each, or 0.
+    pub speakers: u32,
+    pub coded: Option<(Coded, u32, usize)>,
+}
+impl Shape {
+    pub const SILENCE: Shape = Shape { rate: 48000, channels: 2, speakers: 0, coded: None };
 }
 
 /// VLC's volume curve: loudness follows the cube of the slider.
@@ -41,7 +55,7 @@ pub fn dsp_params(s: &Settings, rate: u32) -> DspParams {
 
 impl Route {
     pub fn new(settings: Arc<Settings>) -> Arc<Route> {
-        Arc::new(Route { out: Output::new(), st: Mutex::new(St { sink: None, req: None, settings, speed: 1.0, told: None }) })
+        Arc::new(Route { out: Output::new(), st: Mutex::new(St { sink: None, req: None, settings, speed: 1.0, told: [None, None] }) })
     }
 
     fn apply(st: &St) {
@@ -73,20 +87,21 @@ impl Route {
         self.st.lock().sink.clone()
     }
     /// What to ask of the device for this source, and whether it can stay open the way it is.
-    fn plan(st: &St, rate: i32, channels: usize, speakers: u32) -> (Request, bool) {
+    fn plan(st: &St, src: Shape) -> (Request, bool) {
         let s = &st.settings;
         let req = Request {
             device: s.audio_device.clone(),
-            source_rate: rate.max(8000) as u32,
-            source_channels: channels,
-            source_speakers: speakers,
+            source_rate: src.rate.max(8000),
+            source_channels: src.channels,
+            source_speakers: src.speakers,
             exclusive: s.audio_exclusive,
             channels: s.audio_channels as usize,
+            coded: src.coded,
         };
         let fits = match (&st.sink, &st.req) {
             (Some(k), Some(old)) => {
                 // On its own a device runs the way the source is, so another source may need another start.
-                let same = *old == req || (!req.exclusive && !old.exclusive && old.device == req.device && old.channels == req.channels);
+                let same = *old == req || (!req.exclusive && !old.exclusive && req.coded.is_none() && old.coded.is_none() && old.device == req.device && old.channels == req.channels);
                 // Without sound there is always hope that the device has come back.
                 same && !k.is_dead() && k.audible
             }
@@ -94,24 +109,24 @@ impl Route {
         };
         (req, fits)
     }
-    pub fn fits(&self, rate: i32, channels: usize, speakers: u32) -> bool {
-        Self::plan(&self.st.lock(), rate, channels, speakers).1
+    pub fn fits(&self, src: Shape) -> bool {
+        Self::plan(&self.st.lock(), src).1
     }
     /// A sink fit for this source, and what the user should know about it. The device stays open
     /// between files whenever possible.
     /// `None` if `ok` no longer holds: a stopped session must not change the device.
-    pub fn acquire(&self, rate: i32, channels: usize, speakers: u32, ok: impl FnOnce() -> bool) -> Option<(Arc<Sink>, Option<String>)> {
+    pub fn acquire(&self, src: Shape, ok: impl FnOnce() -> bool) -> Option<(Arc<Sink>, Option<String>)> {
         let mut st = self.st.lock();
         if !ok() {
             return None;
         }
-        let (req, fits) = Self::plan(&st, rate, channels, speakers);
+        let (req, fits) = Self::plan(&st, src);
         if fits {
             return st.sink.clone().map(|k| (k, None));
         }
         let k = self.out.open(req.clone());
-        let news = k.note.clone().filter(|n| st.told.as_ref() != Some(n));
-        st.told = k.note.clone();
+        let told = std::mem::replace(&mut st.told[req.coded.is_some() as usize], k.note.clone());
+        let news = k.note.clone().filter(|n| told.as_ref() != Some(n));
         st.sink = Some(k.clone());
         st.req = Some(req);
         Self::apply(&st);

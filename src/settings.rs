@@ -40,6 +40,7 @@ choices!(DeinterlaceMode {
     Discard = "Discard one field",
     Ivtc = "Film (inverse telecine)",
 });
+choices!(Passthrough { #[default] Off = "Off", Spdif = "Dolby Digital and DTS", Hdmi = "Everything HDMI can carry" });
 choices!(ReplayGain { #[default] Off = "Off", Track = "Track", Album = "Album" });
 choices!(SubBackground { #[default] Outline = "Outline", Box = "Box", Shadow = "Shadow only" });
 choices!(Visualizer { Off = "Off", #[default] Spectrum = "Spectrum", Scope = "Oscilloscope", Vu = "VU meter", Radial = "Radial", Aurora = "Aurora" });
@@ -107,6 +108,7 @@ pub struct Settings {
     pub volume_step: f32,
     pub audio_device: Option<String>,
     pub audio_exclusive: bool,
+    pub passthrough: Passthrough,
     pub audio_channels: u8,
     pub audio_languages: String,
     pub keep_pitch: bool,
@@ -195,6 +197,7 @@ impl Default for Settings {
             volume_step: 0.05,
             audio_device: None,
             audio_exclusive: false,
+            passthrough: Passthrough::default(),
             audio_channels: 0,
             audio_languages: String::new(),
             keep_pitch: true,

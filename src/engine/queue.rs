@@ -1,6 +1,6 @@
 //! Bounded hand-over between the demuxer, the decoders and the display.
 
-use crate::ff::{Decoder, Frame, Packet, sys};
+use crate::ff::{Bursts, Decoder, Frame, Packet, sys};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 
@@ -19,6 +19,8 @@ pub struct Opened {
     pub dec: Decoder,
     pub time_base: sys::AVRational,
     pub fps: f64,
+    /// Set if the sound is to be passed on without being decoded.
+    pub bursts: Option<Bursts>,
 }
 
 pub enum Item {

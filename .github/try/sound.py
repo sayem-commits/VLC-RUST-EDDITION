@@ -108,8 +108,10 @@ def compare(x, rate, bits, parts):
 
 def main(out, exe):
     home, tmp = os.environ['VLC_RUST_HOME'], os.environ['RUNNER_TEMP']
-    def one(name, rate, bits, settings, ch=2, load=0):
+    def one(name, rate, bits, settings, ch=2, load=0, codec=None):
         x = signal(rate, bits, ch); wav = os.path.join(tmp, f'{name}.wav'); write_wav(wav, x, rate, bits)
+        if codec:
+            coded = os.path.join(tmp, f'{name}.mka'); subprocess.run([os.path.join(os.environ['FFMPEG_DIR'], 'bin', 'ffmpeg.exe'), '-v', 'error', '-y', '-i', wav, '-c:a', codec, '-b:a', '640k', coded]); wav = coded
         json.dump({'autoplay_folder': False, 'resume': 'Never', **settings}, open(os.path.join(home, 'settings.json'), 'w'))
         ear = Listener(); burn = [subprocess.Popen([sys.executable, '-c', 'while True: pass']) for _ in range(load)]
         log = os.path.join(out, f'snd-{name}.txt')
@@ -121,12 +123,13 @@ def main(out, exe):
         for b in burn: b.kill()
         print(f'[{name}] {rate} Hz, {bits} bit, {ch} channels'); compare(x, rate, bits, ear.close())
         for l in open(log, errors='replace'):
-            if 'audio' in l or 'sound' in l: print('     ' + l.strip()[:200])
+            if any(w in l for w in ('audio', 'sound', 'Dolby', 'WARN')): print('     ' + l.strip()[:200])
         sys.stdout.flush()
     own = {'audio_exclusive': True}; n = (os.cpu_count() or 4) * 3
     one('shared-48', 48000, 24, {}); one('shared-44', 44100, 16, {}); one('shared-96', 96000, 24, {})
     one('own-44', 44100, 16, own); one('own-48', 48000, 24, own); one('own-96', 96000, 24, own); one('own-192', 192000, 24, own); one('own-22', 22050, 16, own)
     one('own-51', 48000, 24, own, 6); one('shared-51', 48000, 24, {}, 6)
+    one('dolby-refused', 48000, 24, {'passthrough': 'Spdif'}, codec='ac3'); one('dolby-refused-own', 48000, 24, {'passthrough': 'Spdif', **own}, codec='ac3')
     one('busy-shared', 48000, 24, {}, 2, n); one('busy-own', 48000, 24, own, 2, n)
 
 if __name__ == '__main__' and len(sys.argv) > 2:

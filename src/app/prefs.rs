@@ -339,6 +339,7 @@ impl App {
                 });
             });
             r.toggle(ui, "Exclusive mode", "Gives the device the sound bit for bit, at the rate of the source. Other programs are silent meanwhile", &mut s.audio_exclusive);
+            r.choice(ui, "Passthrough", "Sends Dolby and DTS as they are to a receiver on S/PDIF or HDMI, which then sets volume and effects", &mut s.passthrough, Passthrough::ALL, Passthrough::label);
             r.row(ui, "Speakers", "", |ui| {
                 segmented(ui, &mut s.audio_channels, &[(0, "Automatic"), (2, "Stereo"), (6, "5.1"), (8, "7.1")]);
             });

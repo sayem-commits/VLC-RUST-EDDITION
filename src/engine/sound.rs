@@ -1,10 +1,10 @@
 //! Audio decoding thread.
 
 use super::queue::{Flush, Item, Opened};
-use super::route::replay_gain;
+use super::route::{Shape, replay_gain};
 use super::session::Session;
 use crate::audio::Writer;
-use crate::ff::{self, Frame, MixOptions, Resampler};
+use crate::ff::{self, Frame, MixOptions, Packet, Resampler};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -23,6 +23,10 @@ struct Sound {
     trim: usize,
     gain: f32,
     buf: Vec<f32>,
+    /// The device has refused the sound as it is, so it is decoded here.
+    refused: bool,
+    /// Time of the first packet in the burst that is being collected.
+    burst: Option<f64>,
 }
 
 pub fn run(s: Arc<Session>) {
@@ -37,6 +41,8 @@ pub fn run(s: Arc<Session>) {
         trim: 0,
         gain: 1.0,
         buf: vec![],
+        refused: false,
+        burst: None,
         s,
     };
     while !me.s.stopped() {
@@ -45,19 +51,22 @@ pub fn run(s: Arc<Session>) {
             Some(Item::Open(o)) => {
                 me.dec = Some(*o);
                 me.rs = None;
+                me.refused = false;
                 me.gain = me.replay_gain();
             }
             Some(Item::Flush(f)) => {
                 if let Some(d) = &mut me.dec {
                     d.dec.flush();
+                    d.bursts = d.bursts.take().and_then(|b| b.renew().ok());
                 }
                 me.rs = None;
+                me.burst = None;
                 me.flush = f;
                 me.started = false;
                 me.gain = me.replay_gain();
             }
             Some(Item::Packet(p, _)) => {
-                if me.stale() {
+                if me.stale() || me.pass_on(&p) {
                     continue;
                 }
                 let Some(d) = &mut me.dec else { continue };
@@ -165,14 +174,14 @@ impl Sound {
     }
 
     /// Gets hold of the device and starts a new stretch of sound at `start`.
-    fn begin(&mut self, start: f64, rate: i32, channels: usize, speakers: u32) {
+    fn begin(&mut self, start: f64, src: Shape) {
         let after = self.s.after.lock().take();
         if let Some(prev) = &after {
             // Gapless: append right behind the last sample of the previous track.
             while !prev.stopped() && prev.audio_done.load(Acquire) != prev.epoch() && !self.stale() {
                 std::thread::sleep(Duration::from_millis(3));
             }
-            if !self.s.route.fits(rate, channels, speakers) {
+            if !self.s.route.fits(src) {
                 // The device will be opened anew, and what of the previous track is still in it would be lost.
                 self.s.waits.store(true, Release);
                 while !prev.stopped() && !self.stale() && prev.sink.lock().clone().is_some_and(|k| !k.is_dead() && !k.drained()) {
@@ -180,7 +189,7 @@ impl Sound {
                 }
             }
         }
-        let Some((sink, news)) = self.s.route.acquire(rate, channels, speakers, || !self.s.stopped()) else { return };
+        let Some((sink, news)) = self.s.route.acquire(src, || !self.s.stopped()) else { return };
         if let Some(n) = news {
             self.s.notice(n);
         }
@@ -193,6 +202,9 @@ impl Sound {
             w.flush();
         }
         w.mark(self.flush.epoch, start);
+        if self.s.info().is_some_and(|i| self.flush.target <= i.start + 0.001) {
+            w.from_the_beginning();
+        }
         *self.s.sink.lock() = Some(sink.clone());
         if !self.s.chained.load(Acquire) {
             self.s.clock.attach(Some(sink));
@@ -203,7 +215,7 @@ impl Sound {
 
     fn begin_silent(&mut self) {
         if let Some(t) = self.start_point(None) {
-            self.begin(t, 48000, 2, 0);
+            self.begin(t, Shape::SILENCE);
             if let Some(w) = &self.w {
                 w.end();
             }
@@ -224,6 +236,58 @@ impl Sound {
         }
     }
 
+    /// Sends a packet on to a receiver that decodes it. False if that is not possible or not wanted.
+    fn pass_on(&mut self, p: &Packet) -> bool {
+        let Some(d) = &mut self.dec else { return false };
+        let Some(b) = d.bursts.as_mut().filter(|_| !self.refused && self.s.clock.speed() == 1.0) else { return false };
+        let t = ff::ts_secs(p.raw().pts, d.time_base).unwrap_or(self.next);
+        let shape = Shape { rate: b.rate, channels: b.channels, speakers: 0, coded: Some((b.coded, b.source_rate, b.source_channels)) };
+        if !self.started {
+            // Packets cannot be cut: the sound starts with the one that begins closest to the right moment.
+            let long = ff::ts_secs(p.raw().duration, d.time_base).filter(|d| *d > 0.0).unwrap_or(0.032);
+            let Some(start) = self.start_point(Some(t)) else { return true };
+            if t + long / 2.0 < start {
+                return true;
+            }
+            self.begin(t, shape);
+            if self.stale() || !self.started {
+                return true;
+            }
+        }
+        if self.w.as_ref().is_none_or(|w| w.sink.coded.is_none()) {
+            // Starts over with what our decoder makes of it.
+            (self.refused, self.started) = (true, false);
+            return false;
+        }
+        let from = *self.burst.get_or_insert(t);
+        let Some(b) = self.dec.as_mut().and_then(|d| d.bursts.as_mut()) else { return false };
+        let data = match b.pack(p) {
+            Ok(d) => d,
+            Err(e) => {
+                log::debug!("cannot pass on a packet: {e}");
+                self.s.stats.decode_errors.fetch_add(1, Relaxed);
+                return true;
+            }
+        };
+        if data.is_empty() {
+            return true;
+        }
+        self.burst = None;
+        self.s.stats.audio_blocks.fetch_add(1, Relaxed);
+        let gap = from - self.next;
+        if gap > 0.1 && gap < 20.0 {
+            self.silence(gap);
+        } else if gap.abs() > 0.004 {
+            self.w.as_ref().unwrap().mark(self.flush.epoch, from);
+        }
+        self.buf.clear();
+        self.buf.extend(data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
+        self.next = from + (self.buf.len() / shape.channels) as f64 / shape.rate as f64;
+        let w = self.w.as_ref().unwrap();
+        w.write(&self.buf, &|| self.stale());
+        true
+    }
+
     fn frame(&mut self, f: Frame, tb: ff::sys::AVRational) {
         let r = f.raw();
         let (rate, n, ch) = (r.sample_rate, f.samples(), f.channels());
@@ -238,7 +302,7 @@ impl Sound {
             if t + dur <= start + 1e-6 {
                 return;
             }
-            self.begin(start, rate, ch, ff::speakers(&r.ch_layout));
+            self.begin(start, Shape { rate: rate as u32, channels: ch, speakers: ff::speakers(&r.ch_layout), coded: None });
             if self.stale() || !self.started {
                 return;
             }
@@ -312,7 +376,7 @@ impl Sound {
         if self.s.aq.fill().packets == 0 && self.s.selection().video.is_some() {
             if !self.started {
                 let Some(t) = self.start_point(None) else { return };
-                self.begin(t, 48000, 2, 0);
+                self.begin(t, Shape::SILENCE);
             }
             self.silence(0.05);
             self.next += 0.05;

@@ -337,6 +337,18 @@ impl App {
             ui.label(text("Nothing is playing.", 13.0, 450.0).color(p.faint));
             return;
         };
+        let titles: Vec<_> = info.titles.iter().filter(|t| t.secs >= 5.0 || t.number == info.on_title).collect();
+        if titles.len() > 1 {
+            head(ui, "Titles on this disc", |_| {});
+            for t in titles {
+                let name = format!("Title {}  ·  {}", t.number, if t.chapters == 1 { "1 chapter".into() } else { format!("{} chapters", t.chapters) });
+                let on = t.number == info.on_title;
+                if line(ui, 10_000 + t.number as usize, t.secs, &name, on).0.clicked() && !on {
+                    self.play_title(t.number);
+                }
+            }
+            ui.add_space(10.0);
+        }
         if !info.chapters.is_empty() {
             head(ui, "Chapters", |_| {});
             let now = info.chapter_at(t);

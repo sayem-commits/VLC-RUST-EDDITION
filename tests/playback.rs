@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use vlcr::engine::Event;
-use vlcr::settings::Settings;
+use vlcr::settings::{Passthrough, Settings};
 
 #[test]
 fn plays_every_picture_and_every_sample_in_sync() {
@@ -124,7 +124,66 @@ fn another_rate_starts_the_device_anew() {
         r.wav = dir().join(format!("rate-{rate}.wav"));
         let runs = runs(&r.sound(2));
         assert_eq!(runs.len(), 1, "{runs:?}");
-        assert!(runs[0].0 < rate / 50 && runs[0].1 == last, "at {rate}: {runs:?}");
+        // Not even the start is faded.
+        assert_eq!(runs[0], (1, last), "at {rate}");
+    }
+}
+
+/// The packets of a sound track.
+fn packets(f: &std::path::Path, format: Option<&str>) -> Vec<Vec<u8>> {
+    let mut i = vlcr::ff::Input::open(&f.to_string_lossy(), format, &[], Default::default()).unwrap();
+    i.find_streams().unwrap();
+    let a = i.streams().iter().position(|s| unsafe { (*(**s).codecpar).codec_type == vlcr::ff::sys::AVMediaType::AVMEDIA_TYPE_AUDIO }).unwrap();
+    let mut p = vlcr::ff::Packet::new();
+    let mut v = vec![];
+    while i.read(&mut p).is_ok() {
+        if p.stream() == a {
+            v.push(p.data().to_vec());
+        }
+    }
+    v
+}
+
+/// Dolby sound for a receiver has to arrive as it is in the file, whatever the volume and the effects.
+#[test]
+fn sound_for_a_receiver_is_not_touched() {
+    for (codec, frame) in [("ac3", 1536.0 / 48000.0), ("eac3", 1536.0 / 48000.0)] {
+        let f = make(&format!("{codec}.mkv"), &Spec { audio: Some(codec), secs: 3.0, ..Default::default() }.with_float());
+        let all = packets(&f, None);
+        let mut s = Settings { passthrough: Passthrough::Hdmi, volume: 0.5, ..Default::default() };
+        s.audio_fx.eq_on = true;
+        let sent = |r: &mut Rig| {
+            let sound: Vec<u8> = r.sound(2).iter().flatten().flat_map(|x| ((x * 32768.0) as i16).to_le_bytes()).collect();
+            let raw = dir().join(format!("{codec}.spdif"));
+            std::fs::write(&raw, sound).unwrap();
+            packets(&raw, Some("spdif"))
+        };
+        let mut r = Rig::with(codec, s.clone());
+        r.open(&f);
+        assert!(r.run(6.0, |r| r.ended()), "{:?}", r.events);
+        assert!(r.off.iter().all(|o| o.abs() < 0.03), "{:?}", r.off);
+        assert_eq!(r.p.sink().unwrap().underruns.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(sent(&mut r) == all, "{codec} from the start");
+
+        // From the first packet that is not too early.
+        let mut r = Rig::with(codec, s.clone());
+        r.open(&f);
+        r.p.seek(1.0, true);
+        assert!(r.run(6.0, |r| r.ended()), "{:?}", r.events);
+        let from = (1.0f64 / frame).ceil() as usize;
+        let got = sent(&mut r);
+        assert!(got.ends_with(&all[from..]) && got.len() <= all.len() - from + 2, "{codec} after a seek: {} of {}", got.len(), all.len());
+
+        // At another speed only our own decoder can do it.
+        let mut r = Rig::with(codec, s);
+        r.open(&f);
+        let coded = |r: &mut Rig| r.p.sink().is_some_and(|k| k.coded.is_some() && k.position().is_some());
+        assert!(r.run(2.0, coded));
+        r.p.set_speed(1.5);
+        assert!(r.run(2.0, |r| !coded(r) && r.p.sink().is_some_and(|k| k.position().is_some())));
+        r.p.set_speed(1.0);
+        assert!(r.run(2.0, coded));
+        assert!(r.events.iter().all(|e| !matches!(e, Event::Notice(_) | Event::Failed(_))), "{:?}", r.events);
     }
 }
 

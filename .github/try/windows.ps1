@@ -48,6 +48,7 @@ $ff = "$env:FFMPEG_DIR\bin\ffmpeg.exe"
 $clip = "$env:RUNNER_TEMP\ক্লিপ clip.mp4"
 & $ff -v error -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=60 -f lavfi -i "sine=frequency=440:duration=60" -c:v mpeg4 -q:v 4 -c:a aac "$env:RUNNER_TEMP\c.mp4"; Move-Item -Force "$env:RUNNER_TEMP\c.mp4" $clip
 
+"=== what FFmpeg was built with"; (& $ff -hide_banner -buildconf 2>&1 | Select-String -NotMatch 'extra-|prefix|cross|arch|target') -replace '^\s+', '' -join ' '
 "=== Direct3D"
 Get-ChildItem $dir -Filter *.dll | % { "$($_.Name) $($_.Length)" }; Test-Path "$env:WINDIR\System32\d3dcompiler_47.dll"
 $t = Get-Date; $p = Start-It @('-vv') 'app.txt'

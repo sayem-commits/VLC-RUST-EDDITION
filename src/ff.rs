@@ -1756,6 +1756,125 @@ mod accepted {
 }
 pub use accepted::*;
 
+// ---------------------------------------------------------------- sound for a receiver
+
+/// Compressed sound that receivers decode themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coded {
+    Ac3,
+    Dts,
+    Eac3,
+    TrueHd,
+    DtsHd,
+}
+
+impl Coded {
+    /// What a stream can be sent as. Only HDMI has room for everything.
+    pub fn of(par: &sys::AVCodecParameters, hdmi: bool) -> Option<Coded> {
+        use AVCodecID as C;
+        // What comes after the plain kinds of DTS in the list of profiles.
+        const DTS_HD_HRA: c_int = 50;
+        match par.codec_id {
+            C::AV_CODEC_ID_AC3 => Some(Coded::Ac3),
+            C::AV_CODEC_ID_DTS if hdmi && par.profile >= DTS_HD_HRA => Some(Coded::DtsHd),
+            C::AV_CODEC_ID_DTS => Some(Coded::Dts),
+            C::AV_CODEC_ID_EAC3 if hdmi => Some(Coded::Eac3),
+            C::AV_CODEC_ID_TRUEHD if hdmi => Some(Coded::TrueHd),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Coded::Ac3 => "Dolby Digital",
+            Coded::Dts => "DTS",
+            Coded::Eac3 => "Dolby Digital Plus",
+            Coded::TrueHd => "Dolby TrueHD",
+            Coded::DtsHd => "DTS-HD",
+        }
+    }
+}
+
+/// Wraps packets of compressed sound so that they travel like 16-bit samples (IEC 61937).
+pub struct Bursts {
+    pub coded: Coded,
+    /// Of the samples they travel as.
+    pub rate: u32,
+    pub channels: usize,
+    pub source_rate: u32,
+    pub source_channels: usize,
+    ctx: *mut sys::AVFormatContext,
+}
+unsafe impl Send for Bursts {}
+
+impl Bursts {
+    pub fn open(st: &sys::AVStream, hdmi: bool) -> Result<Bursts> {
+        init();
+        let par = unsafe { &*st.codecpar };
+        let coded = Coded::of(par, hdmi).ok_or(Error(sys::AVERROR(libc::EINVAL)))?;
+        let source_rate = par.sample_rate.max(0) as u32;
+        let (rate, channels) = match coded {
+            Coded::Ac3 | Coded::Dts => (source_rate, 2),
+            Coded::Eac3 => (source_rate * 4, 2),
+            Coded::TrueHd | Coded::DtsHd => (if source_rate % 44100 == 0 { 176400 } else { 192000 }, 8),
+        };
+        unsafe {
+            let mut ctx = ptr::null_mut();
+            check(sys::avformat_alloc_output_context2(&mut ctx, ptr::null_mut(), c"spdif".as_ptr(), ptr::null()))?;
+            let mut b = Bursts { coded, rate, channels, source_rate, source_channels: par.ch_layout.nb_channels.max(1) as usize, ctx };
+            let new = sys::avformat_new_stream(ctx, ptr::null());
+            if new.is_null() {
+                return Err(no_mem());
+            }
+            check(sys::avcodec_parameters_copy((*new).codecpar, par))?;
+            (*(*new).codecpar).codec_tag = 0;
+            (*new).time_base = st.time_base;
+            if coded == Coded::DtsHd {
+                check(sys::av_opt_set_int((*ctx).priv_data, c"dtshd_rate".as_ptr(), rate as i64 * 4, 0))?;
+            }
+            b.gather(|ctx| sys::avformat_write_header(ctx, ptr::null_mut()))?;
+            Ok(b)
+        }
+    }
+
+    /// Starts from scratch, without what is still waiting to be complete.
+    pub fn renew(&self) -> Result<Bursts> {
+        let hdmi = !matches!(self.coded, Coded::Ac3 | Coded::Dts);
+        Bursts::open(unsafe { &**(*self.ctx).streams }, hdmi)
+    }
+
+    /// Runs `f` and returns what it has written.
+    fn gather(&mut self, f: impl FnOnce(*mut sys::AVFormatContext) -> c_int) -> Result<Vec<u8>> {
+        unsafe {
+            check(sys::avio_open_dyn_buf(&mut (*self.ctx).pb))?;
+            let r = f(self.ctx);
+            let mut data = ptr::null_mut();
+            let n = sys::avio_close_dyn_buf((*self.ctx).pb, &mut data);
+            (*self.ctx).pb = ptr::null_mut();
+            let out = if data.is_null() || n <= 0 { vec![] } else { std::slice::from_raw_parts(data, n as usize).to_vec() };
+            sys::av_free(data as *mut c_void);
+            check(r)?;
+            Ok(out)
+        }
+    }
+
+    /// 16-bit samples for the channels in turn. Often nothing, since some kinds collect a few packets.
+    pub fn pack(&mut self, p: &Packet) -> Result<Vec<u8>> {
+        let mut p = p.clone();
+        p.raw_mut().stream_index = 0;
+        self.gather(|ctx| unsafe { sys::av_write_frame(ctx, p.as_ptr()) })
+    }
+}
+
+impl Drop for Bursts {
+    fn drop(&mut self) {
+        unsafe {
+            // Lets the muxer free what it holds.
+            let _ = self.gather(|ctx| sys::av_write_trailer(ctx));
+            sys::avformat_free_context(self.ctx);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

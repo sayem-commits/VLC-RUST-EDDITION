@@ -57,6 +57,9 @@ pub struct Entry {
     pub options: Vec<(String, String)>,
     #[serde(skip)]
     pub failed: bool,
+    /// Came out of a list from the network, or was looked at as one already.
+    #[serde(skip)]
+    pub listed: bool,
 }
 
 pub fn next_id() -> u64 {
@@ -95,6 +98,13 @@ pub fn path_from_url(url: &str) -> Option<PathBuf> {
             r
         };
         return Some(PathBuf::from(if cfg!(windows) { r.replace('/', "\\") } else { r }));
+    }
+    // Windows itself knows how to reach shared folders.
+    if cfg!(windows)
+        && let Some(r) = url.strip_prefix("smb://")
+    {
+        let r = r.split_once('@').filter(|(who, _)| !who.contains('/')).map_or(r, |(_, r)| r);
+        return Some(PathBuf::from(format!(r"\\{}", percent_decode(r).replace('/', r"\"))));
     }
     if is_network(url) || (url.contains("://") && !url.contains(":\\")) { None } else { Some(PathBuf::from(url)) }
 }
@@ -356,6 +366,44 @@ fn resolve(s: &str, base: &str) -> String {
     Path::new(base).join(s).to_string_lossy().into_owned()
 }
 
+/// Reads what an address gave that holds no media: the list of a radio station or a podcast.
+pub fn parse_remote(text: &str, url: &str) -> Option<Vec<Entry>> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let kind = ext_of(Path::new(path));
+    let start = text.trim_start_matches(['\u{FEFF}', ' ', '\t', '\r', '\n']);
+    let known = PLAYLIST_EXT.contains(&kind.as_str()) || start.starts_with("#EXTM3U") || start.lines().next().is_some_and(|l| l.contains("://") && !l.contains(' '));
+    let head = start.get(..200.min(start.len())).unwrap_or(start).to_lowercase();
+    if head.contains("<html") || head.contains("<!doctype html") || !(known || start.starts_with('<') || head.starts_with("[playlist]")) {
+        return None;
+    }
+    let mut v = parse(start, &kind, &path[..path.rfind('/').map_or(path.len(), |i| i + 1)])?;
+    v.retain(|e| e.url.contains("://") && e.url != url);
+    v.iter_mut().for_each(|e| e.listed = true);
+    Some(v).filter(|v| !v.is_empty())
+}
+
+/// The episodes of a podcast, in RSS or Atom.
+fn parse_feed(text: &str) -> Vec<Entry> {
+    let (item, rss) = if find_ci(text, "<item", 0).is_some() { ("item", true) } else { ("entry", false) };
+    let about = &text[..find_ci(text, &format!("<{item}"), 0).unwrap_or(text.len())];
+    let show = xml_text(about, "title").unwrap_or_default();
+    let secs = |s: String| s.split(':').try_fold(0.0, |a, p| p.trim().parse::<f64>().ok().map(|p| a * 60.0 + p)).filter(|d| *d > 0.0);
+    let one = |b: &str| {
+        let url = if rss {
+            xml_attr(b, "enclosure", "url").or_else(|| xml_attr(b, "media:content", "url"))
+        } else {
+            b.split("<link").skip(1).map(|l| format!("<link{l}")).find(|l| xml_attr(l, "link", "rel").as_deref() == Some("enclosure")).and_then(|l| xml_attr(&l, "link", "href"))
+        };
+        let mut e = Entry::new(url.filter(|u| u.contains("://"))?.trim());
+        e.title = xml_text(b, "title").or_else(|| xml_text(b, "itunes:title")).unwrap_or_default();
+        e.duration = xml_text(b, "itunes:duration").and_then(secs);
+        e.artist = show.clone();
+        e.album = show.clone();
+        Some(e)
+    };
+    xml_blocks(text, item).into_iter().filter_map(one).collect()
+}
+
 pub fn parse(text: &str, kind: &str, base: &str) -> Option<Vec<Entry>> {
     let head = text.trim_start().get(..200.min(text.trim_start().len())).unwrap_or(text).to_lowercase();
     if head.starts_with("[playlist]") {
@@ -363,6 +411,11 @@ pub fn parse(text: &str, kind: &str, base: &str) -> Option<Vec<Entry>> {
     }
     if text.contains("#EXT-X-") {
         return None; // HLS
+    }
+    // Comments and style sheets may come first.
+    let top = text.get(..4000.min(text.len())).unwrap_or(text);
+    if find_ci(top, "<rss", 0).is_some() || find_ci(top, "<rdf:RDF", 0).is_some() || find_ci(top, "<feed", 0).is_some() {
+        return Some(parse_feed(text));
     }
     if head.contains("<asx") {
         return Some(xml_blocks(text, "entry").into_iter().filter_map(|e| entry_from(&xml_attr(e, "ref", "href")?, xml_text(e, "title"), None, base)).collect());
@@ -606,7 +659,7 @@ mod tests {
         assert_eq!(path_from_url("file:///C:/a%20b.mp4"), Some(PathBuf::from("C:/a b.mp4")));
         assert_eq!(path_from_url("http://x/y"), None);
         if cfg!(windows) {
-            for (url, path) in [("file:///C:/a%20b.mp4", r"C:\a b.mp4"), ("file://nas/films/x.mkv", r"\\nas\films\x.mkv"), ("file://localhost/C:/x.mkv", r"C:\x.mkv")] {
+            for (url, path) in [("file:///C:/a%20b.mp4", r"C:\a b.mp4"), ("file://nas/films/x.mkv", r"\\nas\films\x.mkv"), ("file://localhost/C:/x.mkv", r"C:\x.mkv"), ("smb://nas/films/x%20y.mkv", r"\\nas\films\x y.mkv"), ("smb://me:secret@nas/films", r"\\nas\films")] {
                 assert_eq!(path_from_url(url).unwrap().to_string_lossy(), path);
             }
             let p = PathBuf::from(r"\\nas\films\x.mkv");
@@ -667,5 +720,29 @@ mod tests {
         assert_eq!(seen, ids);
         p.move_to(ids[0], 5);
         assert_eq!(p.items.last().unwrap().id, ids[0]);
+    }
+
+    #[test]
+    fn lists_from_the_network() {
+        let urls = |v: &[Entry]| v.iter().map(|e| e.url.clone()).collect::<Vec<_>>();
+        let v = parse_remote("[playlist]\nFile1=http://a.b:8000/live\nTitle1=The Station\nLength1=-1\n", "http://a.b/listen.pls?x=1").unwrap();
+        assert_eq!((urls(&v), v[0].title.as_str(), v[0].listed), (vec!["http://a.b:8000/live".to_string()], "The Station", true));
+        // Some stations only send the address.
+        assert_eq!(urls(&parse_remote("http://a.b/one.mp3\r\n", "http://a.b/listen").unwrap()), ["http://a.b/one.mp3"]);
+        assert_eq!(urls(&parse_remote("\u{FEFF}#EXTM3U\n#EXTINF:-1,One\nsub/one.ts\n", "https://a.b/tv/all.m3u").unwrap()), ["https://a.b/tv/sub/one.ts"]);
+        for (t, u) in [("<!DOCTYPE html><html><a href='http://x/y.mp3'>", "http://a.b/x.m3u"), ("hello there", "http://a.b/x"), ("http://a.b/x", "http://a.b/x"), ("#EXTM3U\n#EXT-X-TARGETDURATION:5\nx.ts", "http://a.b/x.m3u8"), ("", "http://a.b/x.pls"), ("{\"error\": 1}", "http://a.b/x")] {
+            assert!(parse_remote(t, u).is_none(), "{t}");
+        }
+
+        let rss = r#"<?xml version="1.0"?><!-- made by hand --><rss version="2.0" xmlns:itunes="x"><channel><title>Talk &amp; more</title>
+            <item><title><![CDATA[Two <b>people</b>]]></title><enclosure url="https://c.d/2.mp3?a=1&amp;b=2" length="1" type="audio/mpeg"/><itunes:duration>1:02:03</itunes:duration></item>
+            <item><title>Only text</title></item>
+            <item><title>One</title><itunes:duration>90</itunes:duration><enclosure type="audio/mpeg" url='https://c.d/1.mp3'/></item></channel></rss>"#;
+        let v = parse_remote(rss, "https://c.d/feed").unwrap();
+        assert_eq!(urls(&v), ["https://c.d/2.mp3?a=1&b=2", "https://c.d/1.mp3"]);
+        assert_eq!((v[0].title.as_str(), v[0].duration, v[0].artist.as_str()), ("Two <b>people</b>", Some(3723.0), "Talk & more"));
+        assert_eq!((v[1].title.as_str(), v[1].duration), ("One", Some(90.0)));
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>A</title><entry><title>E</title><link rel="alternate" href="https://c.d/e.html"/><link href="https://c.d/e.ogg" rel="enclosure"/></entry></feed>"#;
+        assert_eq!(urls(&parse_remote(atom, "https://c.d/atom.xml").unwrap()), ["https://c.d/e.ogg"]);
     }
 }

@@ -4,8 +4,9 @@
 //! own choosing. Used exclusively, the device gets our samples bit for bit, at the rate of the source.
 
 use crate::audio::dsp::MAX_CH;
-use crate::audio::pcm::{Kind, Packer, SURROUND_71, rate_plans, speaker_plans, usual_speakers};
+use crate::audio::pcm::{Kind, Packer, STEREO, SURROUND_71, rate_plans, speaker_plans, usual_speakers};
 use crate::audio::{DeviceInfo, Renderer, Request, Sink};
+use crate::ff::Coded;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
@@ -17,7 +18,9 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eMultimedia, eRender,
 };
-use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::KernelStreaming::{
+    KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL, KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS, KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_MLP, KSDATAFORMAT_SUBTYPE_IEC61937_DTS, KSDATAFORMAT_SUBTYPE_IEC61937_DTS_HD, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
+};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -200,6 +203,22 @@ struct Form {
     rate: u32,
     speakers: u32,
     kind: Kind,
+    /// For sound that the other end decodes: its kind, real rate and number of channels.
+    coded: Option<(Coded, u32, usize)>,
+}
+
+/// A format as Windows wants it, with what is added for compressed sound.
+#[repr(C, packed)]
+struct Wave {
+    ext: WAVEFORMATEXTENSIBLE,
+    rate: u32,
+    channels: u32,
+    bytes_per_second: u32,
+}
+impl Wave {
+    fn ptr(&self) -> *const WAVEFORMATEX {
+        (self as *const Wave).cast()
+    }
 }
 
 impl Form {
@@ -209,8 +228,18 @@ impl Form {
     fn block(&self) -> usize {
         self.channels() * self.kind.bytes()
     }
-    fn wave(&self) -> WAVEFORMATEXTENSIBLE {
-        WAVEFORMATEXTENSIBLE {
+    fn wave(&self) -> Wave {
+        let sub = match (self.coded, self.kind) {
+            (Some((Coded::Ac3, ..)), _) => KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL,
+            (Some((Coded::Dts, ..)), _) => KSDATAFORMAT_SUBTYPE_IEC61937_DTS,
+            (Some((Coded::Eac3, ..)), _) => KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_DIGITAL_PLUS,
+            (Some((Coded::TrueHd, ..)), _) => KSDATAFORMAT_SUBTYPE_IEC61937_DOLBY_MLP,
+            (Some((Coded::DtsHd, ..)), _) => KSDATAFORMAT_SUBTYPE_IEC61937_DTS_HD,
+            (None, Kind::F32) => KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            (None, _) => KSDATAFORMAT_SUBTYPE_PCM,
+        };
+        let more = if self.coded.is_some() { size_of::<Wave>() } else { size_of::<WAVEFORMATEXTENSIBLE>() } - size_of::<WAVEFORMATEX>();
+        let ext = WAVEFORMATEXTENSIBLE {
             Format: WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
                 nChannels: self.channels() as u16,
@@ -218,12 +247,14 @@ impl Form {
                 nAvgBytesPerSec: self.rate * self.block() as u32,
                 nBlockAlign: self.block() as u16,
                 wBitsPerSample: self.kind.bytes() as u16 * 8,
-                cbSize: (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16,
+                cbSize: more as u16,
             },
             Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: self.kind.bits() },
             dwChannelMask: self.speakers,
-            SubFormat: if self.kind == Kind::F32 { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { KSDATAFORMAT_SUBTYPE_PCM },
-        }
+            SubFormat: sub,
+        };
+        let (_, rate, channels) = self.coded.unwrap_or((Coded::Ac3, 0, 0));
+        Wave { ext, rate, channels: channels as u32, bytes_per_second: 0 }
     }
 }
 
@@ -274,7 +305,7 @@ impl Client {
         }
         unsafe {
             let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-            c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SHARED_BUFFER, 0, &form.wave().Format, None)?;
+            c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SHARED_BUFFER, 0, form.wave().ptr(), None)?;
             Client::ready(c, form, false)
         }
     }
@@ -291,7 +322,7 @@ impl Client {
             // Both lengths have to be the same: the device takes turns with two such buffers.
             let open = |p: i64| unsafe {
                 let c = new()?;
-                let r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, p, p, &wave.Format, None);
+                let r = c.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, p, p, wave.ptr(), None);
                 Ok::<_, Error>((c, r))
             };
             let (mut c, mut r) = open(period)?;
@@ -538,7 +569,11 @@ fn start(req: &Request) -> std::result::Result<(IMMDevice, Client, Arc<Sink>, St
     let (rate, channels, speakers) = mix_of(&dev).map_err(said)?;
     let mut note = None;
     let mut c = None;
-    if req.exclusive {
+    if let Some(coded) = req.coded {
+        // Eight channels only mean more room here.
+        let form = Form { rate: req.source_rate, speakers: if req.source_channels > 2 { SURROUND_71 } else { STEREO }, kind: Kind::I16, coded: Some(coded) };
+        c = Some(Client::exclusive(&dev, form).map_err(said)?);
+    } else if req.exclusive {
         match own_way(&dev, req, rate, speakers) {
             Ok(x) => c = Some(x),
             Err(e) => {
@@ -555,15 +590,18 @@ fn start(req: &Request) -> std::result::Result<(IMMDevice, Client, Arc<Sink>, St
                 0 => speakers,
                 n => usual_speakers(n),
             };
-            let form = Form { rate, speakers: want, kind: Kind::F32 };
+            let form = Form { rate, speakers: want, kind: Kind::F32, coded: None };
             let plain = if want == speakers { Client::shared(&dev, form, false) } else { Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into()) };
             plain.or_else(|e| if e.code() == AUDCLNT_E_UNSUPPORTED_FORMAT { Client::shared(&dev, form, true) } else { Err(e) }).map_err(said)?
         }
     };
     let f = c.form;
-    let how = format!("{} bit{}", f.kind.bits(), if c.exclusive { ", exclusive" } else { "" });
+    let how = match f.coded {
+        Some((k, ..)) => format!("{} for the receiver", k.name()),
+        None => format!("{} bit{}", f.kind.bits(), if c.exclusive { ", exclusive" } else { "" }),
+    };
     log::info!("audio: {name}, {} Hz, {} channels, {how}, {} frames at a time", f.rate, f.channels(), c.frames);
-    let sink = Sink::for_device(f.rate, f.speakers, name, how, note);
+    let sink = Sink::for_device(f.rate, f.speakers, name, how, note, f.coded.map(|k| k.0));
     Ok((dev, c, sink, id))
 }
 
@@ -574,8 +612,8 @@ fn own_way(d: &IMMDevice, req: &Request, rate: u32, speakers: u32) -> Result<Cli
     for speakers in speaker_plans(req.channels, source, speakers) {
         for rate in rate_plans(req.source_rate, rate) {
             for kind in Kind::WHOLE.into_iter().chain([Kind::F32]) {
-                let form = Form { rate, speakers, kind };
-                let r = unsafe { ask.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &form.wave().Format, None) };
+                let form = Form { rate, speakers, kind, coded: None };
+                let r = unsafe { ask.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, form.wave().ptr(), None) };
                 if r.0 != 0 {
                     if [AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING].contains(&r) {
                         return Err(r.into());

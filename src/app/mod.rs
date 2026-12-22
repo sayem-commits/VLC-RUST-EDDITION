@@ -128,6 +128,15 @@ pub struct Osd {
 }
 
 /// A message that stays for a while and may offer something to do.
+/// What came of looking at an address as a list.
+struct Fetched {
+    id: u64,
+    url: String,
+    items: Vec<Entry>,
+    /// Why it could not be played as it is.
+    why: String,
+}
+
 pub struct Toast {
     pub text: String,
     pub bad: bool,
@@ -193,6 +202,11 @@ pub struct App {
     resume_offer: Option<f64>,
 
     picks: (Sender<(Pick, Vec<PathBuf>)>, Receiver<(Pick, Vec<PathBuf>)>),
+    /// Lists that come from the network, and the entry one is being fetched for.
+    lists: (Sender<Fetched>, Receiver<Fetched>),
+    pub fetching: Option<u64>,
+    /// What came of looking for a newer version: nothing yet, or its number if there is one.
+    pub newer: Arc<parking_lot::Mutex<Option<Result<Option<String>, String>>>>,
     browser: files::Browser,
     /// The sound devices, and when they were looked up.
     pub devices: Arc<parking_lot::Mutex<Option<(u64, Vec<audio::DeviceInfo>)>>>,
@@ -304,6 +318,9 @@ impl App {
             mini: None,
             resume_offer: None,
             picks: channel(),
+            lists: channel(),
+            fetching: None,
+            newer: Arc::default(),
             browser: files::Browser::new(start),
             devices: Arc::default(),
             home: home::HomeState::default(),
@@ -449,6 +466,15 @@ impl App {
         Source { url, format, options: e.options.clone(), start }
     }
 
+    /// Goes to another title of the DVD that is playing.
+    pub fn play_title(&mut self, n: u32) {
+        let Some(e) = self.list.current.and_then(|c| self.list.entry_mut(c)) else { return };
+        e.options.retain(|o| o.0 != "title");
+        e.options.push(("title".into(), n.to_string()));
+        let id = e.id;
+        self.play_at(id, None);
+    }
+
     /// Plays an entry of the queue, from where it was left if the user likes that.
     pub fn play(&mut self, id: u64) {
         let saved = self.list.index_of(id).and_then(|i| self.history.get(&self.list.items[i].url)).and_then(Played::resume_at);
@@ -480,6 +506,7 @@ impl App {
         self.view = View { turns: 0, ..Default::default() };
         self.ended = false;
         self.error = None;
+        self.fetching = None;
         self.sub_delay = [0.0; 2];
         self.sync_marks = [None; 2];
         self.cover = None;
@@ -499,7 +526,9 @@ impl App {
     pub fn remember(&mut self) {
         self.remembered = Instant::now();
         let (Some(e), Some(i)) = (self.list.current_entry(), self.info.clone()) else { return };
-        if !self.player.is_open() || !self.set.keep_history || e.url.starts_with("capture://") {
+        // The place in an extra of a DVD says nothing about the film.
+        let extra = !i.titles.is_empty() && crate::engine::dvd::longest(&i.titles) != Some(i.on_title);
+        if !self.player.is_open() || !self.set.keep_history || e.url.starts_with("capture://") || extra {
             return;
         }
         let p = Played {
@@ -511,7 +540,9 @@ impl App {
             video: i.has_video(),
             at: history::now(),
         };
-        if i.network {
+        let listed = e.listed;
+        // Of a list, its own address is enough.
+        if i.network && !listed {
             self.history.note_stream(&p.url);
         }
         self.history.note(p);
@@ -539,7 +570,10 @@ impl App {
         if let Some(e) = self.list.current.and_then(|c| self.list.entry_mut(c)) {
             // Cue sheets know better than the file they point into.
             if e.start.is_none() {
-                e.title = info.title.clone();
+                // A list often has a better name than the address of a stream.
+                if e.title.is_empty() || info.tag("title").is_some() {
+                    e.title = info.title.clone();
+                }
                 if let Some(a) = info.tag("artist").or_else(|| info.tag("album_artist")) {
                     e.artist = a.to_string();
                 }
@@ -598,7 +632,50 @@ impl App {
         self.blurred = Some(load("blurred", &visual::blur(&s)));
     }
 
+    /// An address without media may hold a list of some: that of a radio station or a podcast.
+    fn try_as_list(&mut self, why: &str) -> bool {
+        let Some(x) = self.list.current.and_then(|c| self.list.entry_mut(c)) else { return false };
+        if !["http://", "https://", "ftp://"].iter().any(|s| x.url.to_lowercase().starts_with(s)) || std::mem::replace(&mut x.listed, true) {
+            return false;
+        }
+        let (id, url, options, why) = (x.id, x.url.clone(), x.options.clone(), why.to_string());
+        let (tx, ctx) = (self.lists.0.clone(), self.ctx.clone());
+        self.player.stop();
+        self.fetching = Some(id);
+        std::thread::spawn(move || {
+            let got = crate::ff::fetch(&url, &options, 32 << 20, Duration::from_secs(20));
+            let items = got.ok().and_then(|d| crate::playlist::parse_remote(&crate::subtitle::to_utf8(&d, ""), &url)).unwrap_or_default();
+            let _ = tx.send(Fetched { id, url, items, why });
+            ctx.request_repaint();
+        });
+        true
+    }
+
+    fn got_list(&mut self, f: Fetched) {
+        let waiting = self.fetching == Some(f.id) && self.list.current == Some(f.id);
+        self.fetching = self.fetching.filter(|i| *i != f.id);
+        let Some(i) = self.list.index_of(f.id) else { return };
+        if f.items.is_empty() {
+            if waiting {
+                self.give_up(f.why);
+            }
+            return;
+        }
+        self.history.note_stream(&f.url);
+        let first = self.list.add(f.items, Some(i + 1));
+        self.list.remove(&[f.id]);
+        if let Some(n) = first.filter(|_| waiting) {
+            self.play(n);
+        }
+    }
+
     fn on_failed(&mut self, e: String) {
+        if !self.try_as_list(&e) {
+            self.give_up(e);
+        }
+    }
+
+    fn give_up(&mut self, e: String) {
         let name = self.list.current_entry().map(Entry::display).unwrap_or_default();
         self.complain(format!("“{name}” cannot be played: {e}"));
         self.error = Some(e);
@@ -664,6 +741,9 @@ impl App {
         self.events();
         while let Ok((what, files)) = self.picks.1.try_recv() {
             self.picked(what, files);
+        }
+        while let Ok(f) = self.lists.1.try_recv() {
+            self.got_list(f);
         }
         self.serve_remote();
         self.drain_hidden();

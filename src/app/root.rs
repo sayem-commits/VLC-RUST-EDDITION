@@ -24,7 +24,7 @@ impl App {
         }
         self.hotkeys();
         self.window_edges();
-        if self.page == Page::Player && (self.player.is_open() || self.error.is_some()) {
+        if self.page == Page::Player && (self.player.is_open() || self.error.is_some() || self.fetching.is_some()) {
             self.player_page(ui, full);
         } else {
             if self.page == Page::Player {

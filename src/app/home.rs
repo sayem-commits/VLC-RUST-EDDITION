@@ -306,6 +306,7 @@ impl App {
             ui.add_space(26.0);
             for (icon, a, b) in [
                 (icons::RADIO, "Internet radio", "Station addresses and .pls or .m3u lists, with the name of the song that is on"),
+                (icons::MICROPHONE, "Podcasts", "The address of the feed; its episodes fill the queue"),
                 (icons::TELEVISION_SIMPLE, "Live television", "Channel lists in M3U format, multicast with udp://@239.0.0.1:1234"),
                 (icons::VIDEO_CAMERA, "Cameras", "rtsp://user:password@192.168.1.20/stream"),
             ] {

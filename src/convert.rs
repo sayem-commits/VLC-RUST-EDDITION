@@ -240,6 +240,10 @@ struct Aud {
     fifo: Vec<f32>,
     /// Samples handed to the encoder so far.
     sent: i64,
+    /// Where they begin. Encoders put some silence in front, which AVI has no way to mention: without
+    /// that much of the beginning everything after it is at the right place.
+    head: i64,
+    no_gap: bool,
     noise: u32,
 }
 
@@ -330,7 +334,7 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
                 AudioPlan::Copy => return Err(format!("this format cannot hold {} sound without converting it", crate::engine::info::codec_label(&s.codec))),
                 AudioPlan::Encode { codec, kbps, channels, rate } => {
                     let dec = Decoder::open(input.stream(s.index), &DecoderOptions::default()).map_err(says("the sound cannot be decoded"))?;
-                    add(s.index, What::Audio(Box::new(Aud { dec, res: None, from: (0, 0, 0), enc: None, codec: *codec, kbps: *kbps, channels: *channels, rate: *rate, fifo: vec![], sent: 0, noise: 1 })));
+                    add(s.index, What::Audio(Box::new(Aud { dec, res: None, from: (0, 0, 0), enc: None, codec: *codec, kbps: *kbps, channels: *channels, rate: *rate, fifo: vec![], sent: 0, head: 0, no_gap: plan.format == "avi", noise: 1 })));
                 }
             }
         }
@@ -916,6 +920,10 @@ fn audio_in(a: &mut Aud, f: &Frame, t: f64, end: Option<f64>, global: bool, made
             *n = ff::cstr(unsafe { (*e.raw().codec).name });
         }
         drop(n);
+        if a.no_gap {
+            a.head = e.raw().initial_padding as i64;
+            a.sent = a.head;
+        }
         a.enc = Some(e);
     }
     let (rate, ch) = {
@@ -939,7 +947,7 @@ fn audio_in(a: &mut Aud, f: &Frame, t: f64, end: Option<f64>, global: bool, made
     let off = want - have;
     if off > rate as i64 / 25 && off < rate as i64 * 600 {
         a.fifo.resize(a.fifo.len() + off as usize * ch, 0.0);
-    } else if off < -(rate as i64 / 25) || have == 0 && off < 0 {
+    } else if off < -(rate as i64 / 25) || have == a.head && off < 0 || a.sent == a.head && a.fifo.is_empty() && off < -2 {
         skip = (-off) as usize;
     }
     let before = a.fifo.len();

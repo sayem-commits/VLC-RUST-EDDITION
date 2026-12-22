@@ -1,4 +1,4 @@
-//! Subtitles from OpenSubtitles.com.
+//! Subtitles from OpenSubtitles.com, and whether there is a newer version of this program.
 
 use crate::ff;
 use serde_json::Value;
@@ -119,6 +119,26 @@ pub fn download(key: &str, id: u64, near: Option<&Path>, lang: &str) -> Result<P
     let f = crate::settings::cache_dir().join("subtitles").join(format!("{id}.{lang}.srt"));
     crate::settings::write_atomic(&f, &d).map_err(|e| e.to_string())?;
     Ok(f)
+}
+
+/// Numbers of a version like "v1.12.3".
+fn version(s: &str) -> Option<Vec<u32>> {
+    s.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next()?.split('.').map(|p| p.parse().ok()).collect()
+}
+
+/// The version that can be downloaded, if it is newer than this one.
+pub fn newer_version() -> Result<Option<String>, String> {
+    let at = std::env::var("VLC_RUST_RELEASES").unwrap_or_else(|_| format!("{}/releases/latest", env!("CARGO_PKG_REPOSITORY").replace("https://github.com/", "https://api.github.com/repos/")));
+    let o = [("user_agent".to_string(), format!("VLC-Rust v{}", env!("CARGO_PKG_VERSION")))];
+    let d = match ff::fetch(&at, &o, 4 << 20, Duration::from_secs(15)) {
+        Ok(d) => d,
+        // Nothing has been released yet.
+        Err(e) if e.to_string().contains("404") => return Ok(None),
+        Err(e) => return Err(format!("The server cannot be reached: {e}")),
+    };
+    let v: Value = serde_json::from_slice(&d).map_err(|_| "The server sent something unexpected.")?;
+    let there = v["tag_name"].as_str().and_then(|t| version(t).map(|n| (n, t.trim_start_matches(['v', 'V']).to_string()))).ok_or("The server sent something unexpected.")?;
+    Ok((Some(there.0) > version(env!("CARGO_PKG_VERSION"))).then_some(there.1))
 }
 
 /// "Some.Film.2019.1080p.BluRay.x264-GRP" becomes "Some Film 2019".

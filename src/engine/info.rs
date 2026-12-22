@@ -77,6 +77,9 @@ pub struct MediaInfo {
     pub cover: Option<Arc<Vec<u8>>>,
     /// Fonts shipped with the file for its subtitles.
     pub fonts: Vec<Arc<Vec<u8>>>,
+    /// What else is on the same DVD, and which of it this is.
+    pub titles: Vec<super::dvd::Title>,
+    pub on_title: u32,
 }
 
 impl MediaInfo {

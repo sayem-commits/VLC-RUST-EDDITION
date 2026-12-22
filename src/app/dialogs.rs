@@ -353,8 +353,43 @@ impl App {
                 ui.label(text(format!("Graphics: {d}"), 12.0, 430.0).color(p.faint));
             }
             ui.add_space(10.0);
-            if button(ui, icons::ARROW_SQUARE_OUT, "Project page", Btn::Normal).clicked() {
-                ui.ctx().open_url(OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
+            let asking = Id::unique("asking for a newer version");
+            let known = self.newer.lock().clone();
+            if known.is_some() {
+                ui.data_mut(|d| d.remove::<bool>(asking));
+            }
+            let busy = ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false);
+            let page = env!("CARGO_PKG_REPOSITORY");
+            let (icon, label) = if busy { (icons::ARROWS_CLOCKWISE, "Looking…") } else { (icons::ARROWS_CLOCKWISE, "Look for a newer version") };
+            // As wide as it was the last time, so that it sits in the middle.
+            let wide = Id::unique("width of the buttons");
+            let w = ui.data(|d| d.get_temp::<f32>(wide)).unwrap_or(356.0);
+            ui.allocate_ui(vec2(w, 36.0), |ui| {
+                let row = ui.horizontal(|ui| {
+                    if let Some(Ok(Some(v))) = &known {
+                        if button(ui, icons::DOWNLOAD_SIMPLE, &format!("Get version {v}"), Btn::Primary).clicked() {
+                            ui.ctx().open_url(OpenUrl::new_tab(format!("{page}/releases/latest")));
+                        }
+                    } else if button_opt(ui, icon, label, Btn::Normal, !busy).clicked() {
+                        ui.data_mut(|d| d.insert_temp(asking, true));
+                        *self.newer.lock() = None;
+                        let (to, ctx) = (self.newer.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            *to.lock() = Some(online::newer_version());
+                            ctx.request_repaint();
+                        });
+                    }
+                    if button(ui, icons::ARROW_SQUARE_OUT, "Project page", Btn::Normal).clicked() {
+                        ui.ctx().open_url(OpenUrl::new_tab(page));
+                    }
+                    ui.min_rect().width()
+                });
+                ui.data_mut(|d| d.insert_temp(wide, row.inner));
+            });
+            match &known {
+                Some(Ok(None)) => _ = ui.label(text("This is the newest version.", 12.5, 450.0).color(p.dim)),
+                Some(Err(e)) => _ = ui.label(text(e, 12.5, 450.0).color(p.dim)),
+                _ => {}
             }
         });
     }

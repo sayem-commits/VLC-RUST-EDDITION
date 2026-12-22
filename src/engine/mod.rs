@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod demux;
+pub mod dvd;
 pub mod info;
 mod picture;
 pub mod pixfmt;
@@ -47,6 +48,8 @@ pub struct Player {
     audio_delay: f64,
     paused_at: Option<Instant>,
     idle: bool,
+    /// When a picture was last asked for.
+    looked: Option<Instant>,
     /// Part of the file to play.
     range: (f64, Option<f64>),
     loop_ab: (Option<f64>, Option<f64>),
@@ -68,6 +71,7 @@ impl Player {
             audio_delay: 0.0,
             paused_at: None,
             idle: false,
+            looked: None,
             range: (0.0, None),
             loop_ab: (None, None),
         }
@@ -199,10 +203,17 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, v: f64) {
-        self.speed = v.clamp(0.05, 16.0);
+        let was = std::mem::replace(&mut self.speed, v.clamp(0.05, 16.0));
         self.route.set_speed(self.speed);
         for s in self.cur.iter().chain(self.next.iter().map(|n| &n.1)) {
             s.clock.set_speed(self.speed);
+        }
+        // Sound for a receiver has only one speed; at any other it has to be decoded here.
+        if let Some(c) = &self.cur
+            && c.coded.load(Relaxed)
+            && (was == 1.0) != (self.speed == 1.0)
+        {
+            c.seek(c.clock.now(), true);
         }
     }
 
@@ -237,6 +248,7 @@ impl Player {
             || s.deinterlace_mode != self.settings.deinterlace_mode
             || s.video_filter != self.settings.video_filter
             || s.video_fx.denoise != self.settings.video_fx.denoise;
+        let passthrough = self.settings.passthrough;
         self.settings = s.clone();
         for x in self.cur.iter().chain(self.next.iter().map(|n| &n.1)) {
             *x.settings.lock() = s.clone();
@@ -244,6 +256,9 @@ impl Player {
         if let Some(c) = &self.cur
             && c.state() == State::Ready
         {
+            if s.passthrough != passthrough && let a @ Some(_) = c.selection().audio {
+                c.select(Kind::Audio, a);
+            }
             if video && let v @ Some(_) = c.selection().video {
                 c.select(Kind::Video, v);
             } else if restart || (filters && self.paused) {
@@ -276,6 +291,8 @@ impl Player {
     /// `lead` is how far ahead of now the display will actually refresh, `slack` how much a
     /// picture may miss its moment to keep an even pace.
     pub fn frame(&mut self, lead: f64, slack: f64) -> (Option<VideoFrame>, Option<f64>) {
+        // Nobody misses what passes while the window is hidden.
+        let watched = self.looked.replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(300));
         let Some(c) = &self.cur else { return (None, None) };
         let serial = c.serial();
         let force = c.first_shown.load(Relaxed) != serial;
@@ -286,7 +303,7 @@ impl Player {
         if let Some(f) = &d.frame {
             c.first_shown.store(serial, Relaxed);
             c.stats.shown.fetch_add(1, Relaxed);
-            if d.skipped > 0 && !force {
+            if d.skipped > 0 && !force && watched {
                 // Only a loss if the display could have shown it.
                 c.stats.late.fetch_add((f.dur / self.speed > 0.012) as u64 * d.skipped as u64, Relaxed);
             }

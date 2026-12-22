@@ -107,6 +107,8 @@ pub struct Session {
     pub(super) chained: AtomicBool,
     /// Ready to follow, but the device has to be opened anew once the item before has been heard.
     pub(super) waits: AtomicBool,
+    /// The sound could go to a receiver without being decoded.
+    pub(super) coded: AtomicBool,
     pub(super) hungry_since: Mutex<Option<Instant>>,
     pub(super) recording: Mutex<Option<PathBuf>>,
     pub(super) notices: Mutex<Vec<String>>,
@@ -156,6 +158,7 @@ impl Session {
             sink: Mutex::new(None),
             chained: AtomicBool::new(after.is_some()),
             waits: AtomicBool::new(false),
+            coded: AtomicBool::new(false),
             after: Mutex::new(after),
             hungry_since: Mutex::new(None),
             recording: Mutex::new(None),

@@ -5,6 +5,7 @@ pub mod dsp;
 pub mod pcm;
 pub mod stretch;
 
+use crate::ff::Coded;
 use dsp::{Chain, DspParams};
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -81,6 +82,8 @@ pub struct Sink {
     pub form: String,
     /// What the user should know about how it was opened.
     pub note: Option<String>,
+    /// Set if the device decodes the sound itself. Then the "samples" are bits that nothing may change.
+    pub coded: Option<Coded>,
     ring: Ring,
     owner: Mutex<u64>,
     write: AtomicU64,
@@ -93,6 +96,8 @@ pub struct Sink {
     ratio: AtomicU64,
     params: Mutex<DspParams>,
     marks: Mutex<VecDeque<Mark>>,
+    /// Where a recording starts from its beginning.
+    begins: AtomicU64,
     // Clock published by the callback (sequence lock).
     seq: AtomicU64,
     pos0: AtomicU64,
@@ -119,6 +124,7 @@ impl Sink {
             speakers: 0,
             form: String::new(),
             note: None,
+            coded: None,
             ring: Ring { buf: (0..frames as usize * channels).map(|_| UnsafeCell::new(0.0)).collect(), frames },
             owner: Mutex::new(0),
             write: AtomicU64::new(0),
@@ -130,6 +136,7 @@ impl Sink {
             ratio: AtomicU64::new(1f64.to_bits()),
             params: Mutex::new(DspParams::default()),
             marks: Mutex::default(),
+            begins: AtomicU64::new(u64::MAX),
             seq: AtomicU64::new(0),
             pos0: AtomicU64::new(0),
             step: AtomicU64::new(0),
@@ -142,8 +149,8 @@ impl Sink {
         }
     }
     /// For a device that says itself which speakers it has.
-    pub fn for_device(rate: u32, speakers: u32, device: String, form: String, note: Option<String>) -> Arc<Sink> {
-        Arc::new(Sink { speakers, form, note, ..Self::make(rate, speakers.count_ones() as usize, device, true) })
+    pub fn for_device(rate: u32, speakers: u32, device: String, form: String, note: Option<String>, coded: Option<Coded>) -> Arc<Sink> {
+        Arc::new(Sink { speakers, form, note, coded, ..Self::make(rate, speakers.count_ones() as usize, device, true) })
     }
 
     pub fn is_dead(&self) -> bool {
@@ -287,6 +294,10 @@ impl Writer {
             s.eos.store(u64::MAX, Release);
             s.marks.lock().push_back(Mark { frame: s.write.load(Relaxed), media, session });
         });
+    }
+    /// What is written next is the very beginning of a recording, not a place somewhere in it.
+    pub fn from_the_beginning(&self) {
+        self.own(|s| s.begins.store(s.write.load(Relaxed), Release));
     }
     /// Declares that nothing follows. Time keeps running past the end.
     pub fn end(&self) {
@@ -504,9 +515,54 @@ impl Renderer {
         self.env <= 0.0
     }
 
+    /// Compressed sound arrives untouched or not at all: a faded copy would be of no use to a receiver.
+    fn pass_on(&mut self, out: &mut [f32], heard_at: u64) {
+        let ch = self.sink.channels;
+        let total = out.len() / ch;
+        out.fill(0.0);
+        let flush = self.sink.flush_to.load(Acquire);
+        if self.sink.read.load(Relaxed) < flush {
+            self.sink.read.store(flush, Release);
+            self.past_end = 0.0;
+            (self.starved, self.running) = (true, false);
+        }
+        let ending = self.sink.eos.load(Acquire) != u64::MAX;
+        if !ending {
+            self.past_end = 0.0;
+        }
+        if self.starved && (ending || self.available() as f64 >= PREFILL_SECS * self.sink.rate as f64) {
+            self.starved = false;
+        }
+        let pos = self.sink.read.load(Relaxed) as f64 + self.past_end;
+        let moving = !self.starved && !self.sink.paused.load(Acquire);
+        if moving {
+            self.scratch.clear();
+            let n = Self::take(&self.sink, total, &mut self.scratch);
+            let quiet = self.sink.params.try_lock().map_or(self.params.gain, |p| p.gain) == 0.0;
+            if !quiet {
+                out[..n * ch].copy_from_slice(&self.scratch);
+            }
+            self.running |= n > 0;
+            if n < total && ending {
+                self.past_end += (total - n) as f64;
+            } else if n < total {
+                if self.running {
+                    self.sink.underruns.fetch_add(1, Relaxed);
+                }
+                (self.starved, self.running) = (true, false);
+            }
+        }
+        // There is no sound of ours to fade out.
+        self.env = 0.0;
+        self.sink.publish(pos, if moving { 1.0 } else { 0.0 }, heard_at);
+    }
+
     /// Fills `out`; its first frame will be heard `latency` seconds from now.
     pub fn render(&mut self, out: &mut [f32], latency: f64) {
         let t0 = now_ns();
+        if self.sink.coded.is_some() {
+            return self.pass_on(out, t0 + (latency * 1e9) as u64);
+        }
         let ch = self.sink.channels;
         let rate = self.sink.rate as f64;
         let total = out.len() / ch;
@@ -573,7 +629,12 @@ impl Renderer {
                 pos0 = Some((self.input_pos(speed), done));
             }
             let at = self.scratch.len();
+            let fresh = goal == 1.0 && self.env <= 0.0 && self.sink.begins.load(Acquire) == self.sink.read.load(Relaxed);
             let mut got = if self.starved { 0 } else { self.produce(n, tempo, ratio) };
+            if fresh && got > 0 && self.scratch[at..at + ch].iter().all(|x| x.abs() < 0.004) {
+                // It starts from silence by itself, and nobody should touch its first note.
+                self.env = 1.0;
+            }
             if got < n && (ended || (eos != u64::MAX && self.available() == 0)) && !self.starved {
                 // Past the end: silence that still counts as time.
                 self.scratch.resize(at + n * ch, 0.0);
@@ -660,6 +721,9 @@ pub struct Request {
     pub exclusive: bool,
     /// 0 follows the device.
     pub channels: usize,
+    /// Sound for a receiver that decodes it itself, with its real rate and number of channels. The
+    /// source is then the form it travels in.
+    pub coded: Option<(Coded, u32, usize)>,
 }
 
 enum Cmd {
@@ -784,8 +848,12 @@ fn device_thread(rx: Receiver<Cmd>, news: Sender<Cmd>) {
             Cmd::Open(req, reply) => {
                 stop(&mut cur);
                 let (sink, r) = open_device(&req).unwrap_or_else(|e| {
-                    log::warn!("no sound output: {e}");
-                    open_null(req.source_rate, 2, format!("No sound: {e}"))
+                    let note = match req.coded {
+                        Some((k, ..)) => format!("{} is decoded here, since the device does not take it as it is: {e}", k.name()),
+                        None => format!("No sound: {e}"),
+                    };
+                    log::warn!("{note}");
+                    open_null(req.source_rate, 2, note)
                 });
                 let _ = reply.send(sink.clone());
                 cur = Some((req, sink, r));
@@ -857,10 +925,11 @@ pub const FILE_DEVICE: &str = "file:";
 
 fn open_file(req: &Request, path: &str) -> std::io::Result<(Arc<Sink>, Running)> {
     let rate = req.source_rate.max(8000);
-    let ch = if req.channels != 0 { req.channels.min(dsp::MAX_CH) } else { req.source_channels.clamp(1, dsp::MAX_CH) };
+    let ch = if req.channels != 0 && req.coded.is_none() { req.channels.min(dsp::MAX_CH) } else { req.source_channels.clamp(1, dsp::MAX_CH) };
     let path = &path.replace('%', &rate.to_string());
     let out = WavFile::create(path, rate, ch)?;
-    let sink = Sink::new(rate, ch, format!("File {path}"), true);
+    let coded = req.coded.map(|c| c.0);
+    let sink = Arc::new(Sink { coded, ..Sink::make(rate, ch, format!("File {path}"), true) });
     Ok((sink.clone(), run_clocked(sink, Some(out))))
 }
 

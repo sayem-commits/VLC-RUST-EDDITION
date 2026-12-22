@@ -129,6 +129,9 @@ impl Clock {
         s.wait_video = false;
         s.sync();
     }
+    pub fn speed(&self) -> f64 {
+        self.0.lock().speed
+    }
     pub fn set_speed(&self, v: f64) {
         let mut s = self.0.lock();
         s.hold = s.read();

@@ -264,7 +264,8 @@ impl App {
 
     fn status(&mut self, ui: &mut Ui, area: Rect, p: &Palette) {
         let c = area.center();
-        match self.state() {
+        let state = if self.fetching.is_some() { Some(State::Opening) } else { self.state() };
+        match state {
             Some(State::Opening) => {
                 spinner(ui, c, 24.0, p.text);
                 if let Some(e) = self.list.current_entry() {

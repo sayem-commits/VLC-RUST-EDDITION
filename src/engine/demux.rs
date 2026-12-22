@@ -4,7 +4,7 @@ use super::info::{Kind, MediaInfo, is_network, language_rank};
 use super::queue::{Flush, Item, Opened};
 use super::session::{Order, Selection, Session, Source, State, fresh};
 use crate::ff::{self, Decoder, DecoderOptions, Input, Muxer, Packet, sys};
-use crate::settings::Settings;
+use crate::settings::{Passthrough, Settings};
 use crate::subtitle::{self, Track, TrackId};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -78,7 +78,9 @@ pub fn resolve(src: &Source) -> Result<Source, String> {
     let path = PathBuf::from(if matches!(scheme, "dvd" | "bluray") { rest } else { &src.url });
     let vts = if path.join("VIDEO_TS").is_dir() { path.join("VIDEO_TS") } else { path.clone() };
     let is_iso = crate::playlist::ext_of(&path) == "iso";
-    if scheme == "bluray" || path.join("BDMV").is_dir() {
+    // An image of a Blu-ray has nothing a DVD has.
+    let blu = is_iso && ff::has_protocol("bluray") && super::dvd::titles(&path).is_empty();
+    if scheme == "bluray" || blu || path.join("BDMV").is_dir() {
         if ff::has_protocol("bluray") {
             out.url = format!("bluray:{}", path.display());
         } else {
@@ -91,6 +93,12 @@ pub fn resolve(src: &Source) -> Result<Source, String> {
         if ff::has_input_format("dvdvideo") {
             out.format = Some("dvdvideo".into());
             out.url = path.to_string_lossy().into_owned();
+            // By itself it would take the first title, which often is a warning or a logo.
+            if !out.options.iter().any(|o| o.0 == "title")
+                && let Some(n) = super::dvd::longest(&super::dvd::titles(&path))
+            {
+                out.options.push(("title".into(), n.to_string()));
+            }
         } else {
             out.url = largest_title(&vts).ok_or(if is_iso || scheme == "dvd" { "this FFmpeg build cannot read DVDs" } else { "no title found on this DVD" })?;
         }
@@ -159,6 +167,10 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
     if src.format.is_some() {
         info.network = true;
         info.seekable = src.format.as_deref() == Some("dvdvideo");
+        if info.seekable {
+            info.titles = super::dvd::titles(Path::new(&src.url));
+            info.on_title = src.options.iter().find(|o| o.0 == "title").and_then(|o| o.1.parse().ok()).unwrap_or(1);
+        }
     }
     info.url = s.source.url.clone();
     if !info.has_video() && !info.has_audio() {
@@ -367,7 +379,12 @@ impl Demux {
             ..Default::default()
         };
         let dec = Decoder::open(st, &o).map_err(|e| e.to_string())?;
-        let o = Opened { dec, time_base: st.time_base, fps: info.map_or(0.0, |x| x.fps) };
+        let pass = k == Kind::Audio && set.passthrough != Passthrough::Off;
+        let bursts = if pass { ff::Bursts::open(st, set.passthrough == Passthrough::Hdmi).ok() } else { None };
+        if k == Kind::Audio {
+            self.s.coded.store(bursts.is_some(), Release);
+        }
+        let o = Opened { dec, time_base: st.time_base, fps: info.map_or(0.0, |x| x.fps), bursts };
         let q = if k == Kind::Video { &self.s.vq } else { &self.s.aq };
         q.push(Item::Open(Box::new(o)));
         Ok(())

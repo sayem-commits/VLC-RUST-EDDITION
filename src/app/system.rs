@@ -65,11 +65,24 @@ pub fn watch_for_crashes() {
     }));
 }
 
+/// For tests: a crash says on the console where it happened, instead of in a dialog.
+pub fn tell_crashes() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::win::prepare();
+}
+
 /// Another crash while one is being reported is not worth a word.
 pub fn report_crash(what: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if QUIET.load(Ordering::Relaxed) {
+        use std::io::Write;
+        // Not with a macro: what those print is kept back while a test runs.
+        let _ = writeln!(std::io::stderr(), "\ncrash: {what}");
         return;
     }
     let what = what.to_string();

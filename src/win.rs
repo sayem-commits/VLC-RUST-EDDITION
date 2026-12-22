@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{EXCEPTION_STACK_OVERFLOW, HMODULE};
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
-use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SetErrorMode, SetUnhandledExceptionFilter};
+use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, RtlCaptureStackBackTrace, SEM_FAILCRITICALERRORS, SetErrorMode, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
@@ -160,7 +160,10 @@ unsafe extern "system" fn fault(p: *const EXCEPTION_POINTERS) -> i32 {
         text += &format!(", access to address {:X}", r.ExceptionInformation[1]);
     }
     if code != EXCEPTION_STACK_OVERFLOW {
-        text += &format!("\n\n{}", std::backtrace::Backtrace::force_capture());
+        // The libraries have no names in them, so the places have to do.
+        let mut at = [std::ptr::null_mut(); 62];
+        let n = unsafe { RtlCaptureStackBackTrace(0, &mut at, None) } as usize;
+        text += &format!("\n\nCalled from {}\n\n{}", at[..n].iter().map(|p| place(*p as usize)).collect::<Vec<_>>().join(", "), std::backtrace::Backtrace::force_capture());
     }
     crate::app::system::report_crash(&text);
     // Ends the program.

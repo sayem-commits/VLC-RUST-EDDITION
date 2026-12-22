@@ -44,6 +44,7 @@ impl Spec {
 }
 
 pub fn dir() -> PathBuf {
+    vlcr::app::system::tell_crashes();
     let d = std::env::temp_dir().join(format!("vlcr-play-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d

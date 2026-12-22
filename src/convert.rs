@@ -62,8 +62,8 @@ impl VCodec {
     /// Encoders to try, the best first. Hardware ones may turn out not to work on this computer.
     fn encoders(self) -> &'static [&'static str] {
         match self {
-            VCodec::H264 => &["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox", "h264_mf", "libopenh264"],
-            VCodec::Hevc => &["libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_videotoolbox", "hevc_mf"],
+            VCodec::H264 => &["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libopenh264"],
+            VCodec::Hevc => &["libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf", "libkvazaar"],
             VCodec::Av1 => &["libsvtav1", "av1_nvenc", "av1_qsv", "av1_amf", "libaom-av1"],
             VCodec::Vp9 => &["libvpx-vp9"],
             VCodec::Vp8 => &["libvpx"],
@@ -214,6 +214,17 @@ struct Vid {
     source_fps: f64,
     last: i64,
     lut: Option<PathBuf>,
+    /// The encoder that works here and the format it is given.
+    with: Option<(&'static str, P)>,
+    /// How much of the picture counts, if the encoder needs it larger.
+    cut: Option<(i32, i32)>,
+}
+impl Drop for Vid {
+    fn drop(&mut self) {
+        if let Some(l) = &self.lut {
+            let _ = std::fs::remove_file(l);
+        }
+    }
 }
 
 struct Aud {
@@ -305,7 +316,7 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
             VideoPlan::Copy => return Err(format!("this format cannot hold {} video without converting it", crate::engine::info::codec_label(&s.codec))),
             VideoPlan::Encode { codec, level, height, fps, deinterlace } => {
                 let dec = Decoder::open(input.stream(s.index), &DecoderOptions::default()).map_err(says("the picture cannot be decoded"))?;
-                add(s.index, What::Video(Box::new(Vid { dec, filter: None, enc: None, codec: *codec, level: *level, height: *height, fps: *fps, deinterlace: *deinterlace, rotation: s.rotation, source_fps: s.fps, last: i64::MIN, lut: None })));
+                add(s.index, What::Video(Box::new(Vid { dec, filter: None, enc: None, codec: *codec, level: *level, height: *height, fps: *fps, deinterlace: *deinterlace, rotation: s.rotation, source_fps: s.fps, last: i64::MIN, lut: None, with: None, cut: None })));
             }
         }
     }
@@ -357,6 +368,7 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
     let mut errors = 0;
     let (mut eof, mut held) = (false, 0usize);
     let mut at = 0.0f64;
+    let mut bridge = (input.format_flags() & sys::AVFMT_TS_DISCONT != 0).then(crate::engine::demux::Bridge::default);
 
     while !eof {
         if pr.cancel.load(Relaxed) {
@@ -383,7 +395,20 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
                 finish(&mut outs, i, &mut sink, global, zero, end, pr)?;
             }
         } else if let Some(i) = outs.iter().position(|o| o.src == pkt.stream() && !o.done && !o.dropped) {
-            let t = ff::ts_secs(if pkt.raw().dts != sys::AV_NOPTS_VALUE { pkt.raw().dts } else { pkt.raw().pts }, outs[i].tb_in);
+            let mut t = ff::ts_secs(if pkt.raw().dts != sys::AV_NOPTS_VALUE { pkt.raw().dts } else { pkt.raw().pts }, outs[i].tb_in);
+            if let (Some(b), Some(x)) = (&mut bridge, t)
+                && info.stream(outs[i].src).is_some_and(|s| s.kind != Some(Kind::Subtitle))
+            {
+                let by = b.over(outs[i].src, x);
+                t = Some(x + by);
+                let by = (by / ff::q2d(outs[i].tb_in)).round() as i64;
+                let r = pkt.raw_mut();
+                for t in [&mut r.pts, &mut r.dts] {
+                    if *t != sys::AV_NOPTS_VALUE {
+                        *t += by;
+                    }
+                }
+            }
             if zero.is_none() {
                 // A copied picture has to start with one that stands on its own.
                 let is_video = info.stream(outs[i].src).is_some_and(|s| s.kind == Some(Kind::Video));
@@ -443,13 +468,6 @@ fn job(plan: &Plan, pr: &Progress, output: &str) -> Result<(), String> {
         }
         if !sink.started {
             start(&mut outs, &mut sink, &input, &info, cover, plan)?;
-        }
-    }
-    for o in &outs {
-        if let What::Video(v) = &o.what
-            && let Some(l) = &v.lut
-        {
-            let _ = std::fs::remove_file(l);
         }
     }
     sink.mux.finish().map_err(says("the file could not be completed"))
@@ -713,9 +731,29 @@ fn chain(v: &mut Vid, f: &Frame) -> Result<String, String> {
     let plan = pixfmt::plan(f.pix_fmt());
     let color = plan.as_ref().map(|p| Color::of(f, p));
     let hdr = color.as_ref().is_some_and(|c| c.hdr());
-    let keeps_hdr = matches!(v.codec, VCodec::Hevc | VCodec::Av1 | VCodec::Vp9 | VCodec::ProRes | VCodec::Ffv1);
-    if (w, h) != (ow, oh) {
-        c.push(format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int"));
+    if v.with.is_none() && v.codec != VCodec::Gif {
+        let deep = plan.as_ref().is_some_and(|p| p.depth > 8) && (hdr && v.codec == VCodec::Vp9 || matches!(v.codec, VCodec::Hevc | VCodec::Av1 | VCodec::ProRes | VCodec::Ffv1));
+        v.with = Some(choose(v, w, h, f.pix_fmt(), deep)?);
+    }
+    let (name, fmt) = v.with.unwrap_or(("gif", P::AV_PIX_FMT_PAL8));
+    let keeps_hdr = matches!(v.codec, VCodec::Hevc | VCodec::Av1 | VCodec::Vp9 | VCodec::ProRes | VCodec::Ffv1) && pixfmt::plan(fmt).is_some_and(|p| p.depth > 8);
+    const SCALE: &str = "flags=lanczos+accurate_rnd+full_chroma_int";
+    // The size may change in the middle of a source, but not in what is made of it.
+    let open = v.enc.as_ref().map(|e| (v.cut.unwrap_or((e.raw().width, e.raw().height)), e.raw().sample_aspect_ratio));
+    if let Some(((ew, eh), q)) = open {
+        let es = if q.num > 0 && q.den > 0 { ff::q2d(q) } else { 1.0 };
+        let wide = ow as f64 * sar / oh as f64 / es;
+        let (pw, ph) = if wide > ew as f64 / eh as f64 { (ew, (ew as f64 / wide / 2.0).round() as i32 * 2) } else { ((eh as f64 * wide / 2.0).round() as i32 * 2, eh) };
+        if (pw, ph) != (ow, oh) {
+            c.push(format!("scale={pw}:{ph}:{SCALE}"));
+        }
+        if (pw, ph) != (ew, eh) {
+            c.push(format!("pad={ew}:{eh}:(ow-iw)/4*2:(oh-ih)/4*2"));
+        }
+        c.push(format!("setsar={}/{}", q.num.max(1), q.den.max(1)));
+        (w, h, square) = (ew, eh, false);
+    } else if (w, h) != (ow, oh) {
+        c.push(format!("scale={w}:{h}:{SCALE}"));
     }
     if hdr && !keeps_hdr {
         // A table made with the same arithmetic as the previews takes HDR to ordinary screens.
@@ -733,11 +771,44 @@ fn chain(v: &mut Vid, f: &Frame) -> Result<String, String> {
         let fps = v.fps.unwrap_or(12.5).min(25.0);
         return Ok(format!("fps={fps}{}{},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", if c.is_empty() { "" } else { "," }, c.join(",")));
     }
-    let name = v.codec.encoders().iter().find(|e| ff::has_encoder(e)).ok_or("no encoder for this format")?;
-    let deep = plan.as_ref().is_some_and(|p| p.depth > 8) && (hdr && keeps_hdr || matches!(v.codec, VCodec::Hevc | VCodec::Av1 | VCodec::ProRes | VCodec::Ffv1));
-    let fmt = pick_format(name, f.pix_fmt(), deep, v.codec);
     c.push(format!("format={}", ff::pix_fmt_name(fmt)));
+    let (dx, dy) = ((8 - w % 8) % 8, (8 - h % 8) % 8);
+    if name == "libkvazaar" && (dx, dy) != (0, 0) {
+        // It only takes whole blocks. What is added repeats the edge and is marked as not to be shown.
+        c.push(format!("pad={}:{},fillborders=right={dx}:bottom={dy}:mode=smear", w + dx, h + dy));
+        v.cut = Some((w, h));
+    }
     Ok(c.join(","))
+}
+
+/// The first encoder that works on this computer. Many need a certain graphics card or driver, which
+/// only shows when they are used.
+fn choose(v: &Vid, w: i32, h: i32, src: P, deep: bool) -> Result<(&'static str, P), String> {
+    let mut err = String::from("no encoder for this format");
+    for name in v.codec.encoders().iter().copied().filter(|e| ff::has_encoder(e)) {
+        let fmt = pick_format(name, src, deep, v.codec);
+        let hardware = ["_nvenc", "_qsv", "_amf", "_mf"].iter().any(|e| name.ends_with(e));
+        let r = if hardware { try_out(v, name, fmt, w, h) } else { Ok(()) };
+        match r {
+            Ok(()) => return Ok((name, fmt)),
+            Err(e) => {
+                log::info!("encoder {name} does not work here: {e}");
+                err = format!("the picture cannot be encoded: {e}");
+            }
+        }
+    }
+    Err(err)
+}
+
+fn try_out(v: &Vid, name: &str, fmt: P, w: i32, h: i32) -> Result<(), ff::Error> {
+    let mut f = Frame::video(fmt, w, h)?;
+    let mut e = open_encoder(v, name, &f, false)?;
+    for i in 0..3 {
+        f.raw_mut().pts = i * 3600;
+        e.send(Some(&f))?;
+    }
+    e.send(None)?;
+    e.receive().map(|_| ())
 }
 
 fn pick_format(encoder: &str, src: P, deep: bool, codec: VCodec) -> P {
@@ -758,20 +829,28 @@ fn pick_format(encoder: &str, src: P, deep: bool, codec: VCodec) -> P {
 }
 
 fn open_video(v: &Vid, g: &Frame, global: bool) -> Result<Encoder, String> {
+    let mut e = open_encoder(v, v.with.map_or("gif", |w| w.0), g, global).map_err(says("the picture cannot be encoded"))?;
+    if let Some((w, h)) = v.cut {
+        e.cut_to(w, h).map_err(says("the picture cannot be encoded"))?;
+    }
+    Ok(e)
+}
+
+fn open_encoder(v: &Vid, name: &str, g: &Frame, global: bool) -> Result<Encoder, ff::Error> {
     let (n, d) = rate_of(v);
     let fps = n as f64 / d as f64;
     let (w, h) = (g.width(), g.height());
     let l = v.level.min(3);
-    let mut err = String::from("no encoder for this format");
-    for name in v.codec.encoders().iter().filter(|e| ff::has_encoder(e)) {
+    {
         let mut o: Vec<(&str, String)> = vec![];
         let mut bitrate = 0i64;
         let mut quality = None;
         // Bits per pixel that look about the same as the quality steps of the others.
         let bits = |k: f64| ((w as f64 * h as f64).powf(0.85) * fps.powf(0.75) * k) as i64;
-        match *name {
+        match name {
             "libx264" => o.extend([("crf", [27, 22, 18, 14][l].to_string()), ("preset", "medium".into())]),
             "libx265" => o.extend([("crf", [29, 25, 20, 16][l].to_string()), ("preset", "medium".into()), ("x265-params", "log-level=error".into())]),
+            "libkvazaar" => o.push(("kvazaar-params", format!("preset=fast,qp={},period={}", [32, 28, 23, 18][l], (fps * 4.0 / 8.0).round() as i32 * 8))),
             "libsvtav1" => o.extend([("crf", [42, 34, 27, 20][l].to_string()), ("preset", "7".into())]),
             "libaom-av1" => o.extend([("crf", [40, 32, 26, 20][l].to_string()), ("cpu-used", "6".into()), ("row-mt", "1".into())]),
             "libvpx-vp9" => o.extend([("crf", [38, 32, 26, 20][l].to_string()), ("row-mt", "1".into()), ("cpu-used", "3".into()), ("deadline", "good".into())]),
@@ -790,7 +869,7 @@ fn open_video(v: &Vid, g: &Frame, global: bool) -> Result<Encoder, String> {
             _ => bitrate = bits([1.0, 1.9, 3.4, 6.0][l] * if v.codec == VCodec::H264 { 1.0 } else { 0.62 }),
         }
         let o: Vec<(String, String)> = o.into_iter().map(|(a, b)| (a.to_string(), b)).collect();
-        let r = Encoder::open(name, &o, global, |c| {
+        Encoder::open(name, &o, global, |c| {
             c.width = w;
             c.height = h;
             c.pix_fmt = g.pix_fmt();
@@ -816,16 +895,8 @@ fn open_video(v: &Vid, g: &Frame, global: bool) -> Result<Encoder, String> {
                 c.global_quality = q;
             }
             c.thread_count = 0;
-        });
-        match r {
-            Ok(e) => return Ok(e),
-            Err(e) => {
-                log::info!("encoder {name} does not work here: {e}");
-                err = format!("the picture cannot be encoded: {e}");
-            }
-        }
+        })
     }
-    Err(err)
 }
 
 // ---------------------------------------------------------------- sound

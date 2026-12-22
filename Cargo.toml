@@ -45,11 +45,23 @@ encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.17"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 libloading = "0.8"
 # What eframe adds by itself in a real window: fonts of the system for scripts ours lack.
 egui_system_font_provider = "0.38.1"
+
+[patch.crates-io]
+glutin-winit = { path = "vendor/glutin-winit" }
 
 [profile.release]
 opt-level = 3

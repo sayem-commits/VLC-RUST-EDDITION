@@ -4,6 +4,7 @@ use super::history::{Played, ago};
 use super::theme::{Palette, pal, text};
 use super::widgets::*;
 use super::window::BAR;
+use super::system::DriveKind;
 use super::{Action, App, Page, icons};
 use crate::engine::info::name_from_url;
 use crate::playlist::{is_audio, path_from_url};
@@ -22,7 +23,6 @@ pub struct HomeState {
 
 struct Devices {
     capture: Vec<(String, String, bool)>,
-    volumes: Vec<(String, PathBuf)>,
 }
 
 struct ScreenOptions {
@@ -363,8 +363,12 @@ impl App {
             });
         });
         let offline = self.offline;
-        let d = self.home.devices.get_or_insert_with(|| Devices { capture: if offline { vec![] } else { crate::ff::capture_devices() }, volumes: super::system::volumes() });
-        let (caps, vols) = (d.capture.clone(), d.volumes.clone());
+        let d = self.home.devices.get_or_insert_with(|| {
+            let c = self.ctx.clone();
+            super::system::look_for_drives(move || c.request_repaint());
+            Devices { capture: if offline { vec![] } else { crate::ff::capture_devices() } }
+        });
+        let caps = d.capture.clone();
         let mut go: Option<String> = None;
         let line = |ui: &mut Ui, icon: &str, a: &str, b: &str| {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -382,11 +386,18 @@ impl App {
         };
         section(ui, "Discs and drives", |_| {});
         let mut any = false;
-        for (n, path) in &vols {
-            let kind = if path.join("VIDEO_TS").is_dir() { "DVD" } else if path.join("BDMV").is_dir() { "Blu-ray" } else { "Drive" };
+        // Playing a whole hard disk makes no sense.
+        for d in super::system::drives().iter().filter(|d| d.kind != DriveKind::Disk) {
+            let what = match d.kind {
+                DriveKind::Dvd => "DVD",
+                DriveKind::BluRay => "Blu-ray",
+                DriveKind::Disc => "Play everything on this disc",
+                DriveKind::Stick => "Play everything on this stick",
+                _ => "Play everything on this drive",
+            };
             any = true;
-            if line(ui, if kind == "Drive" { icons::USB } else { icons::DISC }, n, &format!("{kind}  ·  {}", path.display())) {
-                go = Some(path.to_string_lossy().into_owned());
+            if line(ui, d.icon(), &d.name, what) {
+                go = Some(d.path.to_string_lossy().into_owned());
             }
         }
         if !any {
@@ -405,14 +416,13 @@ impl App {
             }
         }
         section(ui, "Screen", |_| {});
-        let grab = ["gdigrab", "x11grab", "avfoundation"].into_iter().find(|f| crate::ff::has_input_format(f) && (*f != "x11grab" || std::env::var_os("DISPLAY").is_some()));
+        let grab = ["gdigrab", "x11grab"].into_iter().find(|f| crate::ff::has_input_format(f) && (*f != "x11grab" || std::env::var_os("DISPLAY").is_some()));
         match grab {
             Some(f) => {
                 if line(ui, icons::SCREENCAST, "This screen", "Show or record what is on it") {
                     let what = match f {
                         "gdigrab" => "desktop".to_string(),
-                        "x11grab" => std::env::var("DISPLAY").unwrap_or(":0".into()),
-                        _ => "Capture screen 0".into(),
+                        _ => std::env::var("DISPLAY").unwrap_or(":0".into()),
                     };
                     let mut e = crate::playlist::Entry::new(format!("capture://{f}/{what}"));
                     e.title = "Screen".into();

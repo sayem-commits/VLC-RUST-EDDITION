@@ -125,10 +125,7 @@ impl Browser {
                 v.push((i, n.into(), d));
             }
         }
-        v.push((icons::HARD_DRIVE, "Computer".into(), PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })));
-        for (n, d) in super::system::volumes() {
-            v.push((icons::USB, n, d));
-        }
+        v.extend(super::system::drives().into_iter().map(|d| (d.icon(), d.name, d.path)));
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         ui.horizontal_wrapped(|ui| {
             for (icon, n, d) in v {
@@ -244,6 +241,8 @@ impl Browser {
 
     pub fn show(&mut self, ui: &mut Ui, thumbs: Option<&super::thumbs::Thumbs>, bottom: f32) -> Option<Outcome> {
         if !self.loaded {
+            let c = ui.ctx().clone();
+            super::system::look_for_drives(move || c.request_repaint());
             self.refresh();
         }
         let p = pal(ui);

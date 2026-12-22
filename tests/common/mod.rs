@@ -13,6 +13,7 @@ pub const H: i32 = 176;
 pub const RATE: i32 = 48000;
 
 pub struct Spec {
+    pub size: (i32, i32),
     pub fps: (i32, i32),
     pub secs: f64,
     pub video: Option<&'static str>,
@@ -21,6 +22,7 @@ pub struct Spec {
     pub b_frames: i32,
     /// Number of the first sample, so that consecutive files can be told apart.
     pub first_sample: i64,
+    pub first_picture: u32,
     /// Silence with a short tone at this second, instead of numbered samples.
     pub tone_at: Option<f64>,
     pub float: bool,
@@ -28,7 +30,7 @@ pub struct Spec {
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, tone_at: None, float: false }
+        Spec { size: (W, H), fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, first_picture: 0, tone_at: None, float: false }
     }
 }
 
@@ -49,15 +51,16 @@ pub fn dir() -> PathBuf {
 /// Paints `n` as 16 blocks, black for 0 and white for 1.
 pub fn paint(f: &mut Frame, n: u32) {
     let r = f.raw_mut();
-    for y in 0..H {
-        for x in 0..W {
-            let bit = (x / 40) + 8 * (y / 88);
+    let (w, h) = (r.width, r.height);
+    for y in 0..h {
+        for x in 0..w {
+            let bit = (x * 8 / w) + 8 * (y * 2 / h);
             unsafe { *r.data[0].offset((y * r.linesize[0] + x) as isize) = if n >> bit & 1 == 1 { 210 } else { 40 } };
         }
     }
     for p in 1..3 {
-        for y in 0..H / 2 {
-            for x in 0..W / 2 {
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
                 unsafe { *r.data[p].offset((y * r.linesize[p] + x) as isize) = 128 };
             }
         }
@@ -68,7 +71,7 @@ pub fn number(f: &Frame) -> u32 {
     let r = f.raw();
     (0..16)
         .map(|b| {
-            let (x, y) = (b % 8 * 40 + 20, b / 8 * 88 + 44);
+            let (x, y) = ((b % 8 * 2 + 1) * r.width / 16, (b / 8 * 2 + 1) * r.height / 4);
             let v = unsafe { *r.data[0].offset((y * r.linesize[0] + x) as isize) };
             ((v > 125) as u32) << b
         })
@@ -90,8 +93,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     let gh = m.wants_global_header();
     let mut v = s.video.map(|c| {
         Encoder::open(c, &[], gh, |x| {
-            x.width = W;
-            x.height = H;
+            (x.width, x.height) = s.size;
             x.pix_fmt = sys::AVPixelFormat::AV_PIX_FMT_YUV420P;
             x.time_base = sys::AVRational { num: s.fps.1, den: s.fps.0 };
             x.framerate = sys::AVRational { num: s.fps.0, den: s.fps.1 };
@@ -125,8 +127,8 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     };
     while n < frames || at < samples {
         if let (Some(e), true) = (&mut v, n < frames && (n as f64 / fps <= at as f64 / RATE as f64 || at >= samples || a.is_none())) {
-            let mut f = Frame::video(sys::AVPixelFormat::AV_PIX_FMT_YUV420P, W, H).unwrap();
-            paint(&mut f, n as u32);
+            let mut f = Frame::video(sys::AVPixelFormat::AV_PIX_FMT_YUV420P, s.size.0, s.size.1).unwrap();
+            paint(&mut f, n as u32 + s.first_picture);
             f.raw_mut().pts = n;
             e.send(Some(&f)).unwrap();
             pump(e, vi.unwrap(), &mut m);
@@ -174,6 +176,17 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     }
     m.finish().unwrap();
     path
+}
+
+/// Two recordings in one file: the clock starts again in the middle, and the picture has another size.
+pub fn joined(name: &str, size: (i32, i32)) -> PathBuf {
+    let a = Spec { secs: 3.0, video: Some("mpeg2video"), audio: Some("mp2"), ..Default::default() };
+    let b = Spec { size, first_picture: 75, ..Spec { secs: 3.0, video: Some("mpeg2video"), audio: Some("mp2"), ..Default::default() } };
+    let mut d = std::fs::read(make(&format!("a-{name}"), &a)).unwrap();
+    d.extend(std::fs::read(make(&format!("b-{name}"), &b)).unwrap());
+    let p = dir().join(name);
+    std::fs::write(&p, d).unwrap();
+    p
 }
 
 /// Plays without a screen or a sound card, keeping what would have come out.

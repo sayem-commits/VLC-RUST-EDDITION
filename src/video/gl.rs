@@ -535,6 +535,7 @@ impl Renderer {
             return Some(p.id);
         }
         let gl = &self.gl;
+        let begun = std::time::Instant::now();
         let build = || unsafe {
             let id = gl.create_program()?;
             for (kind, src) in [(glow::VERTEX_SHADER, if image { IMAGE_VERTEX } else { VERTEX }), (glow::FRAGMENT_SHADER, key.1.as_str())] {
@@ -554,6 +555,7 @@ impl Renderer {
         match build() {
             Ok(id) => {
                 unsafe { gl.use_program(Some(id)) };
+                log::debug!("built a program for drawing in {:.1} ms", begun.elapsed().as_secs_f64() * 1000.0);
                 self.programs.insert(key, Program { id, at: HashMap::new() });
                 Some(id)
             }

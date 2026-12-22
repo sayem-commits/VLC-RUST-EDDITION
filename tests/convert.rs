@@ -371,3 +371,38 @@ fn over_the_network() {
     let secs = t.join().unwrap();
     assert!((3.0..5.5).contains(&secs), "sent in {secs} s: as fast as it plays");
 }
+
+#[test]
+fn recordings_that_were_joined() {
+    // The second part is wider: 320 × 88 instead of 320 × 176, so it gets bars above and below.
+    let f = joined("joined.ts", (320, 88));
+    let p = plan(&f, "joined.mkv", "matroska", encode(VCodec::Ffv1), sound(ACodec::Flac));
+    run(&p, &Progress::default()).unwrap();
+    let g = read(Path::new(&p.output));
+    assert_eq!(g.size, (W, H));
+    assert!((g.duration - 6.0).abs() < 0.2, "{} s", g.duration);
+    // The last pictures of the first part may be lost to the decoder at the seam.
+    assert!(g.pictures.len() >= 146 && g.pictures.last().unwrap().0 == 149, "{:?}", g.pictures);
+    assert!(g.pictures.iter().all(|(n, t)| (t - *n as f64 / 25.0).abs() < 0.03), "{:?}", g.pictures);
+    let mut s = vlcr::still::Stills::open(&p.output, &[]).unwrap();
+    for (t, bars) in [(1.0, false), (5.0, true)] {
+        let px = s.at(t, W).unwrap();
+        assert_eq!(px.rgba[(20 * W as usize + 20) * 4] < 20, bars, "at {t} s");
+    }
+}
+
+#[test]
+fn odd_sizes_stay_as_they_are() {
+    if !VCodec::Hevc.available() {
+        return;
+    }
+    let spec = Spec { size: (326, 182), secs: 1.0, audio: None, ..Default::default() };
+    let f = make("odd.mkv", &spec);
+    for (ext, format) in [("mp4", "mp4"), ("mkv", "matroska"), ("ts", "mpegts")] {
+        let g = check(ext, &plan(&f, &format!("odd-out.{ext}"), format, encode(VCodec::Hevc), None), &spec);
+        assert_eq!(g.size, (326, 182), "{ext}");
+        let s = vlcr::still::Stills::open(&dir().join(format!("odd-out.{ext}")).to_string_lossy(), &[]).unwrap();
+        let v = s.info.of(vlcr::engine::Kind::Video).next().unwrap();
+        assert_eq!((v.width, v.height), (326, 182), "{ext}");
+    }
+}

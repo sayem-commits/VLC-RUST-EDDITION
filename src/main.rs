@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use parking_lot::Mutex;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use vlcr::app::history::History;
 use vlcr::app::{App, MIN_SIZE, actions::Action, system};
 use vlcr::settings::{Repeat, Settings};
@@ -94,14 +96,21 @@ fn read_args(list: impl Iterator<Item = String>) -> Result<Option<Args>, String>
 
 struct Shell(App);
 
+/// Pictures drawn so far.
+static DRAWN: AtomicU32 = AtomicU32::new(0);
+/// What played when the window closed, and where in it.
+static PLAYED: Mutex<Option<(String, f64)>> = Mutex::new(None);
+
 impl eframe::App for Shell {
     fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+        DRAWN.fetch_add(1, Relaxed);
         self.0.logic();
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.0.frame(ui);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        *PLAYED.lock() = self.0.current_url().filter(|_| self.0.player.is_open()).map(|u| (u, self.0.player.position()));
         self.0.shutdown();
         self.0.player.stop();
         self.0.screen.lock().destroy();
@@ -116,6 +125,7 @@ impl eframe::App for Shell {
 
 fn main() {
     system::use_console();
+    system::watch_for_crashes();
     let a = match read_args(std::env::args().skip(1)) {
         Ok(Some(a)) => a,
         Ok(None) => return,
@@ -200,7 +210,27 @@ fn main() {
     );
     instance::forget();
     if let Err(e) = r {
-        system::alert(&format!("The window cannot be opened: {e}\n\nThe pictures are drawn with OpenGL. A new driver for the graphics card often helps."));
+        if !recover(&e.to_string()) {
+            system::alert(&format!("The graphics card cannot be used: {e}\n\nA new driver for it often helps."));
+        }
         std::process::exit(1);
     }
+}
+
+/// Starts the program again if something about the graphics card has failed. A window can only be
+/// opened once by the same process.
+fn recover(e: &str) -> bool {
+    let var = |k: &str| std::env::var(k).ok();
+    if DRAWN.load(Relaxed) < 5 {
+        // Direct3D did not work. The driver's own OpenGL is the other way to draw.
+        log::error!("cannot draw: {e}");
+        return cfg!(windows) && var("VLC_RUST_GL").is_none() && system::start_again(&std::env::args().skip(1).collect::<Vec<_>>(), &[("VLC_RUST_GL", "wgl")]);
+    }
+    // The driver broke down, or was replaced. Go on where it happened, but not over and over.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if var("VLC_RUST_AGAIN").and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| now < t + 30) {
+        return false;
+    }
+    let args = PLAYED.lock().take().map_or(vec![], |(url, at)| vec![format!("--start-time={at:.1}"), "--".into(), url]);
+    system::start_again(&args, &[("VLC_RUST_AGAIN", &now.to_string())])
 }

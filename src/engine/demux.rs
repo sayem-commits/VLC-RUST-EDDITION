@@ -20,14 +20,39 @@ struct Demux {
     info: Arc<MediaInfo>,
     /// Recent packets of the audio tracks not playing, so that switching to them is instant.
     aux: HashMap<usize, VecDeque<(Packet, f64)>>,
-    /// Corrections for streams whose timestamps jump.
-    shift: HashMap<usize, f64>,
+    bridge: Bridge,
     last: HashMap<usize, f64>,
     rec: Option<Recorder>,
     past: Past,
     rate_at: Instant,
     rate_bytes: u64,
     no_hw: bool,
+}
+
+/// Leads over jumps in the timestamps of broadcast streams and of recordings that were joined.
+#[derive(Default)]
+pub(crate) struct Bridge {
+    shift: HashMap<usize, f64>,
+    last: HashMap<usize, f64>,
+}
+
+impl Bridge {
+    /// What to add to time `t` of stream `i`, so that it follows the times before it.
+    pub fn over(&mut self, i: usize, t: f64) -> f64 {
+        let mut s = self.shift.get(&i).copied().unwrap_or(0.0);
+        if let Some(l) = self.last.get(&i) {
+            let by = t + s - l;
+            if !(-0.5..10.0).contains(&by) {
+                // Another stream may have made the same jump already.
+                let mine = s - by;
+                s = self.shift.values().copied().find(|x| (x - mine).abs() < 1.5).unwrap_or(mine);
+                log::info!("timestamps jump by {by:.1} s");
+                self.shift.insert(i, s);
+            }
+        }
+        self.last.insert(i, t + s);
+        s
+    }
 }
 
 pub fn run(s: Arc<Session>) {
@@ -176,7 +201,7 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         input,
         info: info.clone(),
         aux: HashMap::new(),
-        shift: HashMap::new(),
+        bridge: Bridge::default(),
         last: HashMap::new(),
         rec: None,
         past: Past::default(),
@@ -471,7 +496,7 @@ impl Demux {
         }
         self.s.eof.store(false, Release);
         self.last.clear();
-        self.shift.clear();
+        self.bridge = Bridge::default();
         self.aux.clear();
         self.past = Past::default();
         let f = Flush { serial, epoch, target: t, precise };
@@ -551,20 +576,12 @@ impl Demux {
         // Make timestamps relative to the start, and bridge jumps in broadcast streams.
         let raw = p.raw();
         let stamp = if raw.dts != sys::AV_NOPTS_VALUE { raw.dts } else { raw.pts };
-        let mut shift = self.shift.get(&i).copied().unwrap_or(0.0);
-        let mut ts = ff::ts_secs(stamp, tb).map(|t| t - self.info.start + shift);
-        if kind != Kind::Subtitle
-            && let (Some(t), Some(l)) = (ts, self.last.get(&i))
-            && self.input.format_flags() & sys::AVFMT_TS_DISCONT != 0
-            && (t - l).abs() > 10.0
-        {
-            // Another stream may have made the same jump already.
-            let mine = shift + l - t;
-            shift = self.shift.values().copied().find(|s| (s - mine).abs() < 1.5).unwrap_or(mine);
-            log::info!("timestamps jump by {:.1} s", t - l);
-            self.shift.insert(i, shift);
-            ts = ff::ts_secs(stamp, tb).map(|t| t - self.info.start + shift);
-        }
+        let ts = ff::ts_secs(stamp, tb).map(|t| t - self.info.start);
+        let shift = match ts {
+            Some(t) if kind != Kind::Subtitle && self.input.format_flags() & sys::AVFMT_TS_DISCONT != 0 => self.bridge.over(i, t),
+            _ => 0.0,
+        };
+        let ts = ts.map(|t| t + shift);
         let off = ((self.info.start - shift) / ff::q2d(tb).max(1e-12)).round() as i64;
         let r = p.raw_mut();
         if r.pts != sys::AV_NOPTS_VALUE {

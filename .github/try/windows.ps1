@@ -17,6 +17,13 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  delegate bool E(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] static extern bool EnumWindows(E e, IntPtr p);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  // The largest visible window of a process.
+  public static IntPtr Main(int id) { IntPtr best = IntPtr.Zero; long size = 10000;
+    EnumWindows((h, p) => { uint q; GetWindowThreadProcessId(h, out q); R r; if (q == id && IsWindowVisible(h) && GetWindowRect(h, out r)) { long a = (long)(r.Rt - r.L) * (r.B - r.T); if (a > size) { size = a; best = h; } } return true; }, IntPtr.Zero); return best; }
 }
 '@
 function Shot($n) {
@@ -29,8 +36,8 @@ function Get-State { $a = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBy
 function Rect { $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r); $script:r = $r; "window $($r.L),$($r.T) $($r.Rt - $r.L)x$($r.B - $r.T) max $([W]::IsZoomed($h)) min $([W]::IsIconic($h)) style $('{0:x}' -f [W]::GetWindowLong($h, -16))" }
 function Key($k) { [void][W]::SetForegroundWindow($h); Start-Sleep -Milliseconds 150; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 900 }
 function Click($x, $y) { [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 250; [W]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 60; [W]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 900 }
-function Drag($x, $y, $dx, $dy) { [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 300; [W]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 200; 1..8 | % { [void][W]::SetCursorPos($x + $dx * $_ / 8, $y + $dy * $_ / 8); Start-Sleep -Milliseconds 40 }; Start-Sleep -Milliseconds 200; [W]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 900 }
-function Start-It([string[]]$a, $log) { $p = Start-Process -PassThru -FilePath $exe -ArgumentList $a -RedirectStandardError "$Out\$log" -RedirectStandardOutput "$Out\$log.out"; $p }
+function Drag($x, $y, $dx, $dy) { [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 300; [W]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 200; 1..8 | % { [void][W]::SetCursorPos([int]($x + $dx * $_ / 8), [int]($y + $dy * $_ / 8)); Start-Sleep -Milliseconds 40 }; Start-Sleep -Milliseconds 200; [W]::mouse_event(4, 0, 0, 0, 0); Start-Sleep -Milliseconds 900 }
+function Start-It([string[]]$a, $log) { $o = @{ FilePath = $exe; PassThru = $true; RedirectStandardError = "$Out\$log"; RedirectStandardOutput = "$Out\$log.out" }; if ($a) { $o.ArgumentList = $a }; Start-Process @o }
 
 try { Set-DisplayResolution -Width 1600 -Height 900 -Force } catch { "resolution: $_" }
 "screen: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
@@ -39,17 +46,11 @@ $ff = "$env:FFMPEG_DIR\bin\ffmpeg.exe"
 $clip = "$env:RUNNER_TEMP\ক্লিপ clip.mp4"
 & $ff -v error -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=60 -f lavfi -i "sine=frequency=440:duration=60" -c:v mpeg4 -q:v 4 -c:a aac "$env:RUNNER_TEMP\c.mp4"; Move-Item -Force "$env:RUNNER_TEMP\c.mp4" $clip
 
-"=== without a graphics driver"
-$p = Start-It @('-v') 'app0.txt'; Start-Sleep 6; Shot '00-no-driver'; "running: $(-not $p.HasExited)"; if (-not $p.HasExited) { $p.Kill() }; Start-Sleep 1
-
-"=== with Mesa"
-curl.exe -fsSL --retry 5 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z
-7z x -y -omesa mesa.7z | Out-Null; Get-ChildItem mesa\x64 | % { $_.Name } | Out-String -Width 200
-Copy-Item mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll $dir
-$env:GALLIUM_DRIVER = 'llvmpipe'
+"=== Direct3D"
+Get-ChildItem $dir -Filter *.dll | % { "$($_.Name) $($_.Length)" }; Test-Path "$env:WINDIR\System32\d3dcompiler_47.dll"
 $t = Get-Date; $p = Start-It @('-vv') 'app.txt'
-for ($i = 0; $i -lt 500; $i++) { $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break }; Start-Sleep -Milliseconds 20 }
-$h = $p.MainWindowHandle; "window after $(((Get-Date) - $t).TotalSeconds) s, title $($p.MainWindowTitle)"
+for ($i = 0; $i -lt 500; $i++) { $h = [W]::Main($p.Id); if ($h -ne 0) { break }; Start-Sleep -Milliseconds 10 }
+$p.Refresh(); "window after $(((Get-Date) - $t).TotalSeconds) s, title $($p.MainWindowTitle)"
 Start-Sleep 3; Rect; Shot '01-home'
 "=== second start"
 $t = Get-Date; $q = Start-It @("`"$clip`"") 'app1.txt'; $q.WaitForExit(8000); "exit $($q.ExitCode) after $(((Get-Date) - $t).TotalSeconds) s"
@@ -57,8 +58,8 @@ Start-Sleep 2; Get-State; Shot '02-playing'; Start-Sleep 5; Get-State
 "=== keys"
 Key ' '; Get-State; Key ' '; Get-State; Key 'f'; Start-Sleep 1; Rect; Shot '03-full'; Key '{ESC}'; Start-Sleep 1; Rect; Get-State
 "=== move, resize, maximise, minimise"
-Rect; Drag ($r.L + 500) ($r.T + 20) -60 40; Rect
-Drag ($r.Rt - 3) ($r.B - 3) -100 -50; Rect; Shot '04-resized'
+Rect; Drag ($r.L + 500) ($r.T + 20) (-60) 40; Rect
+Drag ($r.Rt - 3) ($r.B - 3) (-100) (-50); Rect; Shot '04-resized'
 [void][W]::SetCursorPos($r.L + 400, $r.T + 300); Start-Sleep -Milliseconds 300
 Click ($r.Rt - 63) ($r.T + 20); Rect; Shot '05-max'; Click ($r.Rt - 63) ($r.T + 20); Rect
 Click ($r.Rt - 105) ($r.T + 20); Rect; Get-State; $q = Start-It @() 'app2.txt'; Start-Sleep 2; Rect; Get-State
@@ -70,6 +71,16 @@ $c1 = $p.TotalProcessorTime; Start-Sleep 6; $p.Refresh(); "cpu $((($p.TotalProce
 "=== close"
 Rect; Click ($r.Rt - 21) ($r.T + 20); [void]$p.WaitForExit(6000); "closed $($p.HasExited), exit $($p.ExitCode)"
 Get-ChildItem $env:VLC_RUST_HOME | % { $_.Name }; Get-Content -Raw "$env:VLC_RUST_HOME\history.json"
-"=== log"; Get-Content "$Out\app.txt" | Select-String -NotMatch 'DEBUG' | Select-Object -Last 40
-Get-Content "$Out\app0.txt"
+"=== log"; Get-Content "$Out\app.txt" | Select-String -NotMatch 'DEBUG ffmpeg' | Select-Object -Last 80
+"=== OpenGL of the driver"
+curl.exe -fsSL --retry 5 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z
+7z x -y -omesa mesa.7z | Out-Null
+Copy-Item mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll $dir
+$env:GALLIUM_DRIVER = 'llvmpipe'; $env:VLC_RUST_GL = 'wgl'
+$p = Start-It @('-vv', "`"$clip`"") 'app3.txt'; Start-Sleep 5; Get-State; Shot '09-opengl'; $p.Kill(); Start-Sleep 1
+Get-Content "$Out\app3.txt" | Select-String 'drawing with'
+"=== neither of them"
+$env:VLC_RUST_GL = $null; Remove-Item "$dir\opengl32.dll", "$dir\libgallium_wgl.dll"; Rename-Item "$dir\libEGL.dll" 'x.dll'
+$p = Start-It @('-v') 'app4.txt'; Start-Sleep 6; Shot '10-neither'; Get-Process vlc-rust -ErrorAction SilentlyContinue | % { "running $($_.Id)"; $_.Kill() }
+Rename-Item "$dir\x.dll" 'libEGL.dll'; Get-Content "$Out\app4.txt"
 Stop-Transcript | Out-Null

@@ -235,3 +235,18 @@ fn pictures_that_cannot_be_decoded_are_reported() {
     r.open(&f);
     assert!(r.run(5.0, |r| r.ended() || r.events.iter().any(|e| matches!(e, Event::Failed(_)))), "it neither ends nor fails: {:?}", r.events);
 }
+
+#[test]
+fn recordings_that_were_joined() {
+    // As when two parts of a recording are glued together: the clock begins again, the size is another.
+    let f = joined("joined.ts", (400, 200));
+    let mut r = Rig::new("joined");
+    r.open(&f);
+    assert!(r.run(10.0, |r| r.ended()), "never ended: {:?}", r.events);
+    let n = r.numbers();
+    assert!(n.windows(2).all(|w| w[1] > w[0]), "{n:?}");
+    // The last pictures of the first part may be lost to the decoder at the seam.
+    assert!(n.len() >= 146 && n[0] == 0 && *n.last().unwrap() == 149, "{} pictures: {n:?}", n.len());
+    let worst = r.off[1..].iter().cloned().fold(0.0, f64::max);
+    assert!(worst < 0.05, "late by {worst}");
+}

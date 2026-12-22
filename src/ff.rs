@@ -1478,6 +1478,10 @@ impl Muxer {
             (*st).time_base = (*e.ctx).time_base;
             (*st).avg_frame_rate = (*e.ctx).framerate;
             (*st).sample_aspect_ratio = (*e.ctx).sample_aspect_ratio;
+            if let Some((f, w, h)) = &e.cut {
+                check(sys::avcodec_parameters_copy((*st).codecpar, (*f.ctx).par_out))?;
+                ((*(*st).codecpar).width, (*(*st).codecpar).height) = (*w, *h);
+            }
             for (k, v) in meta {
                 sys::av_dict_set(&mut (*st).metadata, c(k).as_ptr(), c(v).as_ptr(), 0);
             }
@@ -1559,8 +1563,39 @@ impl Drop for Muxer {
     }
 }
 
+/// Changes coded data on its way, such as a note in its headers.
+struct BitFilter {
+    ctx: *mut sys::AVBSFContext,
+}
+impl BitFilter {
+    fn new(what: &str, e: &Encoder) -> Result<BitFilter> {
+        unsafe {
+            let mut f = BitFilter { ctx: ptr::null_mut() };
+            check(sys::av_bsf_list_parse_str(c(what).as_ptr(), &mut f.ctx))?;
+            check(sys::avcodec_parameters_from_context((*f.ctx).par_in, e.ctx))?;
+            (*f.ctx).time_base_in = (*e.ctx).time_base;
+            check(sys::av_bsf_init(f.ctx))?;
+            Ok(f)
+        }
+    }
+    fn apply(&mut self, p: Packet) -> Result<Packet> {
+        unsafe {
+            check(sys::av_bsf_send_packet(self.ctx, p.as_ptr()))?;
+            check(sys::av_bsf_receive_packet(self.ctx, p.as_ptr()))?;
+        }
+        Ok(p)
+    }
+}
+impl Drop for BitFilter {
+    fn drop(&mut self) {
+        unsafe { sys::av_bsf_free(&mut self.ctx) }
+    }
+}
+
 pub struct Encoder {
     pub ctx: *mut sys::AVCodecContext,
+    /// Says in the headers that only this much of the picture is to be shown.
+    cut: Option<(BitFilter, c_int, c_int)>,
 }
 unsafe impl Send for Encoder {}
 
@@ -1572,7 +1607,7 @@ impl Encoder {
             if codec.is_null() {
                 return Err(Error(sys::AVERROR(libc::ENOSYS)));
             }
-            let e = Encoder { ctx: sys::avcodec_alloc_context3(codec) };
+            let e = Encoder { ctx: sys::avcodec_alloc_context3(codec), cut: None };
             if e.ctx.is_null() {
                 return Err(no_mem());
             }
@@ -1595,7 +1630,16 @@ impl Encoder {
     pub fn receive(&mut self) -> Result<Packet> {
         let p = Packet::new();
         check(unsafe { sys::avcodec_receive_packet(self.ctx, p.as_ptr()) })?;
-        Ok(p)
+        match &mut self.cut {
+            Some((f, ..)) => f.apply(p),
+            None => Ok(p),
+        }
+    }
+    /// Shows only the first `w` columns and `h` lines of an H.265 picture.
+    pub fn cut_to(&mut self, w: c_int, h: c_int) -> Result<()> {
+        let (dx, dy) = (self.raw().width - w, self.raw().height - h);
+        self.cut = Some((BitFilter::new(&format!("hevc_metadata=crop_right={dx}:crop_bottom={dy}"), self)?, w, h));
+        Ok(())
     }
 }
 impl Drop for Encoder {

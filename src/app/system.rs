@@ -1,5 +1,6 @@
 //! What differs between operating systems: file dialogs, power saving, opening folders.
 
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -45,6 +46,49 @@ fn wait_for<F: std::future::Future + Send + 'static>(f: F, done: impl FnOnce(F::
             std::thread::park();
         }
     });
+}
+
+/// Has crashes written to a file and told to the user, since a program without a console would just
+/// vanish.
+pub fn watch_for_crashes() {
+    #[cfg(windows)]
+    crate::win::prepare();
+    let main = std::thread::current().id();
+    let old = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        old(i);
+        // The others only stop what they were doing.
+        if std::thread::current().id() == main {
+            report_crash(&format!("{i}\n\n{}", std::backtrace::Backtrace::force_capture()));
+        }
+    }));
+}
+
+/// Another crash while one is being reported is not worth a word.
+pub fn report_crash(what: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let what = what.to_string();
+    // From a thread of its own: a dialog hands out messages for the windows of its thread, and ours is
+    // not fit to take any.
+    let t = std::thread::spawn(move || {
+        let log: String = crate::logging::lines().iter().rev().take(60).rev().map(|l| format!("{:9.3} {} {}: {}\n", l.at, l.level, l.from, l.text)).collect();
+        let p = crate::settings::config_dir().join("crash.txt");
+        let _ = std::fs::create_dir_all(crate::settings::config_dir());
+        let saved = std::fs::write(&p, format!("{}\n\n{what}\n\nLast messages:\n{log}", crate::versions())).is_ok();
+        let first = what.lines().next().unwrap_or_default();
+        alert(&format!("The player has to stop because of a fault in the program.\n\n{first}{}", if saved { format!("\n\nMore about it is in {}", p.display()) } else { String::new() }));
+    });
+    let _ = t.join();
+}
+
+/// Starts the program once more. `env` tells the new one what the old one knows.
+pub fn start_again(args: &[String], env: &[(&str, &str)]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    Command::new(exe).args(args).envs(env.iter().copied()).spawn().is_ok()
 }
 
 /// Tells the user why the program cannot start. There is no window yet to say it in.
@@ -220,23 +264,70 @@ pub fn show_in_folder(p: &Path) {
     }
 }
 
-/// Drives, sticks and discs, with a name for each.
-pub fn volumes() -> Vec<(String, PathBuf)> {
-    let mut v = vec![];
-    if cfg!(windows) {
-        for l in b'A'..=b'Z' {
-            let p = PathBuf::from(format!("{}:\\", l as char));
-            if p.exists() {
-                v.push((format!("Drive {}:", l as char), p));
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DriveKind {
+    Disk,
+    Stick,
+    Disc,
+    Dvd,
+    BluRay,
+    Network,
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: DriveKind,
+}
+impl Drive {
+    pub fn icon(&self) -> &'static str {
+        match self.kind {
+            DriveKind::Disk => super::icons::HARD_DRIVE,
+            DriveKind::Stick => super::icons::USB,
+            DriveKind::Network => super::icons::GLOBE,
+            _ => super::icons::DISC,
+        }
+    }
+}
+
+static DRIVES: Mutex<(Vec<Drive>, bool)> = Mutex::new((vec![], false));
+
+/// Disks, sticks and discs, as they were when `look_for_drives` last had a look.
+pub fn drives() -> Vec<Drive> {
+    DRIVES.lock().0.clone()
+}
+
+/// Leaves the looking to a thread: a disc that has to start turning takes seconds to answer.
+pub fn look_for_drives(done: impl FnOnce() + Send + 'static) {
+    if std::mem::replace(&mut DRIVES.lock().1, true) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut v = list_drives();
+        for d in v.iter_mut().filter(|d| !matches!(d.kind, DriveKind::Disk | DriveKind::Network)) {
+            if d.path.join("VIDEO_TS").is_dir() {
+                d.kind = DriveKind::Dvd;
+            } else if d.path.join("BDMV").is_dir() {
+                d.kind = DriveKind::BluRay;
             }
         }
-        return v;
-    }
+        *DRIVES.lock() = (v, false);
+        done();
+    });
+}
+
+#[cfg(windows)]
+use crate::win::list_drives;
+
+#[cfg(not(windows))]
+fn list_drives() -> Vec<Drive> {
+    let mut v = vec![Drive { name: "Computer".into(), path: "/".into(), kind: DriveKind::Disk }];
     let user = std::env::var("USER").unwrap_or_default();
     for r in [PathBuf::from("/media").join(&user), PathBuf::from("/run/media").join(&user), "/mnt".into()] {
         for e in std::fs::read_dir(r).into_iter().flatten().flatten() {
             if e.path().is_dir() {
-                v.push((e.file_name().to_string_lossy().into_owned(), e.path()));
+                v.push(Drive { name: e.file_name().to_string_lossy().into_owned(), path: e.path(), kind: DriveKind::Stick });
             }
         }
     }

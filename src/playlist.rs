@@ -85,10 +85,16 @@ impl Entry {
 pub fn path_from_url(url: &str) -> Option<PathBuf> {
     if let Some(r) = url.strip_prefix("file://") {
         let r = percent_decode(r.strip_prefix("localhost").unwrap_or(r));
-        // file:///C:/x on Windows.
+        // file:///C:/x and file://server/share/x on Windows.
         let b = r.as_bytes();
-        let r = if b.len() > 2 && b[0] == b'/' && b[2] == b':' { r[1..].to_string() } else { r };
-        return Some(PathBuf::from(r));
+        let r = if b.len() > 2 && b[0] == b'/' && b[2] == b':' {
+            r[1..].to_string()
+        } else if cfg!(windows) && !b.is_empty() && b[0] != b'/' && b.get(1) != Some(&b':') {
+            format!("//{r}")
+        } else {
+            r
+        };
+        return Some(PathBuf::from(if cfg!(windows) { r.replace('/', "\\") } else { r }));
     }
     if is_network(url) || (url.contains("://") && !url.contains(":\\")) { None } else { Some(PathBuf::from(url)) }
 }
@@ -343,8 +349,8 @@ fn resolve(s: &str, base: &str) -> String {
         }
         return format!("{}/{s}", base.trim_end_matches('/'));
     }
-    // Lists written on Windows use backslashes.
-    let s = if cfg!(windows) { s.to_string() } else { s.replace('\\', "/") };
+    // Lists come from other systems, too.
+    let s = if cfg!(windows) { s.replace('/', "\\") } else { s.replace('\\', "/") };
     Path::new(base).join(s).to_string_lossy().into_owned()
 }
 
@@ -597,18 +603,26 @@ mod tests {
         assert_eq!(path_from_url(&url_from_path(&p)), Some(p));
         assert_eq!(path_from_url("file:///C:/a%20b.mp4"), Some(PathBuf::from("C:/a b.mp4")));
         assert_eq!(path_from_url("http://x/y"), None);
+        if cfg!(windows) {
+            for (url, path) in [("file:///C:/a%20b.mp4", r"C:\a b.mp4"), ("file://nas/films/x.mkv", r"\\nas\films\x.mkv"), ("file://localhost/C:/x.mkv", r"C:\x.mkv")] {
+                assert_eq!(path_from_url(url).unwrap().to_string_lossy(), path);
+            }
+            let p = PathBuf::from(r"\\nas\films\x.mkv");
+            assert_eq!(path_from_url(&url_from_path(&p)), Some(p));
+        }
         assert_eq!(path_from_url("C:\\x\\y.mp4"), Some(PathBuf::from("C:\\x\\y.mp4")));
     }
 
     #[test]
     fn reads_common_playlists() {
         let m = parse("#EXTM3U\n#EXTVLCOPT:http-user-agent=X/1\n#EXTINF:123,Some – Title\nmusic/a.mp3\nhttp://h/b\n", "m3u", "/base").unwrap();
-        assert_eq!((m[0].url.as_str(), m[0].title.as_str(), m[0].duration), ("/base/music/a.mp3", "Some – Title", Some(123.0)));
+        let file = |p: &[&str]| p.iter().fold(PathBuf::from(p[0]), |a, b| a.join(b)).to_string_lossy().into_owned();
+        assert_eq!((m[0].url.as_str(), m[0].title.as_str(), m[0].duration), (file(&["/base", "music", "a.mp3"]).as_str(), "Some – Title", Some(123.0)));
         assert_eq!(m[0].options, [("user_agent".to_string(), "X/1".to_string())]);
         assert_eq!(m[1].url, "http://h/b");
         assert!(parse("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.ts\n", "m3u8", "/b").is_none());
         let p = parse("[playlist]\nFile1=http://r/1\nTitle1=Radio\nLength1=-1\nFile2=x.ogg\n", "pls", "/b").unwrap();
-        assert_eq!((p[0].title.as_str(), p[0].duration, p[1].url.as_str()), ("Radio", None, "/b/x.ogg"));
+        assert_eq!((p[0].title.as_str(), p[0].duration, p[1].url.as_str()), ("Radio", None, file(&["/b", "x.ogg"]).as_str()));
         let a = parse("<ASX version=\"3.0\"><Entry><Title>T &amp; U</Title><Ref href=\"http://s/1\"/></Entry></ASX>", "asx", "").unwrap();
         assert_eq!((a[0].title.as_str(), a[0].url.as_str()), ("T & U", "http://s/1"));
         let c = parse("PERFORMER \"P\"\nTITLE \"Al\"\nFILE \"d.flac\" WAVE\n TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 00 03:10:00\n  INDEX 01 03:12:37\n", "cue", "/m").unwrap();

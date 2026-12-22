@@ -3,7 +3,7 @@
 use eframe::egui;
 use std::path::Path;
 use vlcr::app::history::History;
-use vlcr::app::{App, MIN_SIZE, actions::Action};
+use vlcr::app::{App, MIN_SIZE, actions::Action, system};
 use vlcr::settings::{Repeat, Settings};
 use vlcr::{instance, logging};
 
@@ -115,6 +115,7 @@ impl eframe::App for Shell {
 }
 
 fn main() {
+    system::use_console();
     let a = match read_args(std::env::args().skip(1)) {
         Ok(Some(a)) => a,
         Ok(None) => return,
@@ -201,7 +202,7 @@ fn main() {
     );
     instance::forget();
     if let Err(e) = r {
-        eprintln!("vlc-rust: the window cannot be opened: {e}");
+        system::alert(&format!("The window cannot be opened: {e}\n\nThe pictures are drawn with OpenGL. A new driver for the graphics card often helps."));
         std::process::exit(1);
     }
 }

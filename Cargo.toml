@@ -48,6 +48,8 @@ rfd = "0.17"
 
 [dev-dependencies]
 libloading = "0.8"
+# What eframe adds by itself in a real window: fonts of the system for scripts ours lack.
+egui_system_font_provider = "0.38.1"
 
 [profile.release]
 opt-level = 3

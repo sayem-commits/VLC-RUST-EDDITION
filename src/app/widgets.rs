@@ -17,7 +17,66 @@ pub fn put_text(p: &Painter, pos: Pos2, align: Align2, s: &str, size: f32, weigh
     w
 }
 
+/// egui draws words that run from right to left correctly, but one after the other from the left.
+/// This puts them in the order they are read in.
+pub fn reading_order(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)) {
+        return s.into();
+    }
+    let info = unicode_bidi::BidiInfo::new(s, None);
+    let mut out = String::with_capacity(s.len());
+    for p in &info.paragraphs {
+        let (levels, runs) = info.visual_runs(p, p.range.clone());
+        for r in runs {
+            let t = &s[r.clone()];
+            if levels[r.start].is_rtl() {
+                // Words, and each space and sign between them, the last one first. Brackets turn
+                // round.
+                let word = |c: char| c.is_alphanumeric() || !c.is_ascii() && !c.is_whitespace();
+                let mut parts: Vec<&str> = vec![];
+                let mut from = 0;
+                for (i, c) in t.char_indices() {
+                    let cut = i > 0 && !(word(c) && t[..i].ends_with(word));
+                    if cut {
+                        parts.push(&t[from..i]);
+                        from = i;
+                    }
+                }
+                parts.push(&t[from..]);
+                out.extend(parts.into_iter().rev().map(|w| match w {
+                    "(" => ")",
+                    ")" => "(",
+                    "[" => "]",
+                    "]" => "[",
+                    w => w,
+                }));
+            } else {
+                out += t;
+            }
+        }
+    }
+    out.into()
+}
+
 pub fn line(p: &Painter, s: &str, size: f32, weight: f32, color: Color32, max: f32) -> std::sync::Arc<Galley> {
+    let shown = reading_order(s);
+    let g = one_line(p, &shown, size, weight, color, max);
+    if !g.elided || matches!(shown, std::borrow::Cow::Borrowed(_)) {
+        return g;
+    }
+    // The end of such a text is at the left: leave words out there.
+    let mut words: Vec<&str> = s.split_whitespace().collect();
+    while words.len() > 1 {
+        words.pop();
+        let g = one_line(p, &format!("…{}", reading_order(&words.join(" "))), size, weight, color, max);
+        if !g.elided {
+            return g;
+        }
+    }
+    g
+}
+
+fn one_line(p: &Painter, s: &str, size: f32, weight: f32, color: Color32, max: f32) -> std::sync::Arc<Galley> {
     let mut job = text::LayoutJob::default();
     let mut f = TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
     f.coords.push(b"wght", weight);
@@ -568,6 +627,14 @@ pub fn bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_from_right_to_left() {
+        assert_eq!(reading_order("plain text"), "plain text");
+        assert_eq!(reading_order("אב גד הו"), "הו גד אב");
+        assert_eq!(reading_order("Film אב גד 7"), "Film 7 גד אב");
+        assert_eq!(reading_order("אב (גד).mp4"), "mp4.(גד) אב");
+    }
 
     #[test]
     fn times() {

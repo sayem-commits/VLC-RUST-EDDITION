@@ -2775,6 +2775,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_glow",
+ "egui_system_font_provider",
  "encoding_rs",
  "ffmpeg-sys-next",
  "fontique",

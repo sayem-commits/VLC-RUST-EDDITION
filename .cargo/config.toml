@@ -1,0 +1,6 @@
+# The program should start on a fresh Windows, which lacks Microsoft's C++ runtime libraries.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

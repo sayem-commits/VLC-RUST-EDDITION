@@ -47,6 +47,26 @@ fn wait_for<F: std::future::Future + Send + 'static>(f: F, done: impl FnOnce(F::
     });
 }
 
+/// Tells the user why the program cannot start. There is no window yet to say it in.
+pub fn alert(text: &str) {
+    eprintln!("vlc-rust: {text}");
+    #[cfg(any(windows, target_os = "macos"))]
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VLC Rust Edition").set_description(text).show();
+}
+
+/// Lets a program without a console of its own print to the one it was started from.
+pub fn use_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        // The parent's console. Output that was redirected stays where it goes.
+        unsafe { AttachConsole(u32::MAX) };
+    }
+}
+
 /// Shows the system's own file dialog. False if there is none, so that ours has to do.
 pub fn native_dialog(ask: &Ask, tx: Sender<Vec<PathBuf>>, wake: impl Fn() + Send + 'static) -> bool {
     #[cfg(any(windows, target_os = "macos"))]

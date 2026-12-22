@@ -1,3 +1,6 @@
 /target
+/dist
+/ffmpeg
+/ffmpeg.zip
 *.pdb
 .DS_Store

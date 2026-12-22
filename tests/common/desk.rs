@@ -33,6 +33,7 @@ impl Desk {
     pub fn open(w: usize, h: usize, ppp: f32, set: Settings, history: History) -> Option<Desk> {
         let screen = Screen::open(w, h)?;
         let ctx = Context::default();
+        ctx.add_font_provider(std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()));
         let painter = Painter::new(screen.gl.clone(), "", None, false).unwrap();
         let mut app = App::new(&ctx, screen.gl.clone(), set, history);
         app.offline = true;

@@ -826,6 +826,9 @@ mod tests {
         let mut c = Chain::new(48000, 2);
         c.snap_gain(0.5);
         let mut v = sine(187.3, 48000.0, 96000, 0.5);
+        for (f, r) in v.chunks_mut(2).zip(sine(251.1, 48000.0, 96000, 0.5).chunks(2)) {
+            f[1] = r[0];
+        }
         let mut g = [0f32; 10];
         g[2] = 9.0;
         let eq = Some(EqCoefs::design(48000.0, &g, 0.0, true));
@@ -843,8 +846,8 @@ mod tests {
             }
             c.process(&p, b, |_, _| {});
         }
-        let step = v.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
-        assert!(step < 0.02, "discontinuity of {step}");
+        let step = v.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.035, "discontinuity of {step}");
     }
 
     #[test]

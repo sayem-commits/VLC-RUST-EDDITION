@@ -272,6 +272,16 @@ impl Frame {
         check(unsafe { sys::av_frame_get_buffer(f.0, 0) })?;
         Ok(f)
     }
+    pub fn audio(fmt: AVSampleFormat, rate: i32, channels: i32, samples: i32) -> Result<Frame> {
+        let mut f = Frame::new();
+        let r = f.raw_mut();
+        r.format = fmt as c_int;
+        r.sample_rate = rate;
+        r.nb_samples = samples;
+        unsafe { sys::av_channel_layout_default(&mut r.ch_layout, channels) };
+        check(unsafe { sys::av_frame_get_buffer(f.0, 0) })?;
+        Ok(f)
+    }
     pub fn width(&self) -> i32 {
         self.raw().width
     }
@@ -429,8 +439,38 @@ unsafe extern "C" fn interrupt_cb(p: *mut c_void) -> c_int {
 pub struct Input {
     ctx: *mut sys::AVFormatContext,
     pub interrupt: Arc<Interrupt>,
+    mem: *mut sys::AVIOContext,
 }
 unsafe impl Send for Input {}
+
+struct Mem {
+    data: Vec<u8>,
+    pos: usize,
+}
+unsafe extern "C" fn mem_read(p: *mut c_void, buf: *mut u8, n: c_int) -> c_int {
+    let m = unsafe { &mut *(p as *mut Mem) };
+    let n = (n.max(0) as usize).min(m.data.len() - m.pos);
+    if n == 0 {
+        return sys::AVERROR_EOF;
+    }
+    unsafe { ptr::copy_nonoverlapping(m.data[m.pos..].as_ptr(), buf, n) };
+    m.pos += n;
+    n as c_int
+}
+unsafe extern "C" fn mem_seek(p: *mut c_void, off: i64, whence: c_int) -> i64 {
+    const AVSEEK_SIZE: c_int = 0x10000;
+    let m = unsafe { &mut *(p as *mut Mem) };
+    let len = m.data.len() as i64;
+    let to = match whence & 0xffff {
+        _ if whence & AVSEEK_SIZE != 0 => return len,
+        0 => off,
+        1 => m.pos as i64 + off,
+        2 => len + off,
+        _ => return -1,
+    };
+    m.pos = to.clamp(0, len) as usize;
+    m.pos as i64
+}
 
 impl Input {
     pub fn open(url: &str, format: Option<&str>, options: &[(String, String)], interrupt: Arc<Interrupt>) -> Result<Input> {
@@ -457,7 +497,25 @@ impl Input {
             let mut d = Dict::from(options);
             // On failure avformat_open_input frees the context itself.
             check(sys::avformat_open_input(&mut ctx, c(url).as_ptr(), fmt as _, d.as_mut()))?;
-            Ok(Input { ctx, interrupt })
+            Ok(Input { ctx, interrupt, mem: ptr::null_mut() })
+        }
+    }
+
+    /// Opens a file already held in memory. `name` helps to recognise the format.
+    pub fn from_memory(name: &str, data: Vec<u8>) -> Result<Input> {
+        init();
+        unsafe {
+            let mut ctx = sys::avformat_alloc_context();
+            let buf = sys::av_malloc(16384) as *mut u8;
+            let m = Box::into_raw(Box::new(Mem { data, pos: 0 }));
+            let io = sys::avio_alloc_context(buf, 16384, 0, m as *mut c_void, Some(mem_read), None, Some(mem_seek));
+            if ctx.is_null() || io.is_null() {
+                return Err(no_mem());
+            }
+            (*ctx).pb = io;
+            let r = check(sys::avformat_open_input(&mut ctx, c(name).as_ptr(), ptr::null_mut(), ptr::null_mut()));
+            let me = Input { ctx, interrupt: Arc::default(), mem: io };
+            r.map(|_| me)
         }
     }
 
@@ -559,7 +617,44 @@ fn check64(v: i64) -> Result<i64> {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        unsafe { sys::avformat_close_input(&mut self.ctx) }
+        unsafe {
+            sys::avformat_close_input(&mut self.ctx);
+            if !self.mem.is_null() {
+                drop(Box::from_raw((*self.mem).opaque as *mut Mem));
+                sys::av_freep(&mut (*self.mem).buffer as *mut _ as *mut c_void);
+                sys::avio_context_free(&mut self.mem);
+            }
+        }
+    }
+}
+
+/// Reads a whole resource through FFmpeg's protocols (http, https, ftp, file …).
+pub fn fetch(url: &str, options: &[(String, String)], limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+    init();
+    let int = Interrupt::default();
+    int.arm(Some(timeout));
+    unsafe {
+        let cb = sys::AVIOInterruptCB { callback: Some(interrupt_cb), opaque: &int as *const _ as *mut c_void };
+        let mut io = ptr::null_mut();
+        let mut d = Dict::from(options);
+        check(sys::avio_open2(&mut io, c(url).as_ptr(), sys::AVIO_FLAG_READ, &cb, d.as_mut()))?;
+        let mut out = vec![];
+        let mut buf = [0u8; 32768];
+        let r = loop {
+            let n = sys::avio_read(io, buf.as_mut_ptr(), buf.len() as c_int);
+            if n == sys::AVERROR_EOF || n == 0 {
+                break Ok(out);
+            }
+            if n < 0 {
+                break Err(Error(n));
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if out.len() > limit {
+                break Err(Error(sys::AVERROR(libc::EFBIG)));
+            }
+        };
+        sys::avio_closep(&mut io);
+        r
     }
 }
 
@@ -744,6 +839,73 @@ impl Decoder {
     pub fn set_skip(&mut self, d: sys::AVDiscard) {
         unsafe { (*self.ctx).skip_frame = d }
     }
+    /// Decodes one subtitle packet.
+    pub fn subtitle(&mut self, p: &Packet) -> Result<Option<Subtitle>> {
+        unsafe {
+            let mut s: sys::AVSubtitle = std::mem::zeroed();
+            let mut got = 0;
+            check(sys::avcodec_decode_subtitle2(self.ctx, &mut s, &mut got, p.as_ptr()))?;
+            if got == 0 {
+                return Ok(None);
+            }
+            let mut out = Subtitle { start: s.start_display_time as f64 / 1000.0, end: None, items: vec![] };
+            if s.end_display_time != 0 && s.end_display_time != u32::MAX {
+                out.end = Some(s.end_display_time as f64 / 1000.0);
+            }
+            let rects = if s.rects.is_null() { &[] } else { std::slice::from_raw_parts(s.rects, s.num_rects as usize) };
+            for r in rects.iter().map(|r| &**r) {
+                match r.type_ {
+                    sys::AVSubtitleType::SUBTITLE_ASS => out.items.push(SubItem::Ass(cstr(r.ass))),
+                    sys::AVSubtitleType::SUBTITLE_TEXT => out.items.push(SubItem::Ass(format!("0,0,Default,,0,0,0,,{}", cstr(r.text).replace('\n', "\\N")))),
+                    sys::AVSubtitleType::SUBTITLE_BITMAP if r.w > 0 && r.h > 0 && !r.data[0].is_null() && !r.data[1].is_null() => {
+                        let (w, h, st) = (r.w as usize, r.h as usize, r.linesize[0] as usize);
+                        let pal = std::slice::from_raw_parts(r.data[1] as *const u32, 256);
+                        let mut rgba = Vec::with_capacity(w * h * 4);
+                        for y in 0..h {
+                            for i in std::slice::from_raw_parts(r.data[0].add(y * st), w) {
+                                let c = pal[*i as usize];
+                                let a = c >> 24;
+                                // Premultiplied, as the renderer expects.
+                                let m = |v: u32| ((v & 255) * a / 255) as u8;
+                                rgba.extend([m(c >> 16), m(c >> 8), m(c), a as u8]);
+                            }
+                        }
+                        out.items.push(SubItem::Bitmap { x: r.x, y: r.y, w, h, rgba });
+                    }
+                    _ => {}
+                }
+            }
+            sys::avsubtitle_free(&mut s);
+            Ok(Some(out))
+        }
+    }
+    /// The ASS script header describing styles, for text subtitles.
+    pub fn subtitle_header(&self) -> String {
+        let r = self.raw();
+        if r.subtitle_header.is_null() || r.subtitle_header_size <= 0 {
+            return String::new();
+        }
+        let b = unsafe { std::slice::from_raw_parts(r.subtitle_header, r.subtitle_header_size as usize) };
+        String::from_utf8_lossy(b).trim_end_matches('\0').to_string()
+    }
+    /// A decoder that is not tied to a stream, e.g. for closed captions carried in the picture.
+    pub fn bare(id: AVCodecID, options: &[(&str, &str)]) -> Result<Decoder> {
+        unsafe {
+            let codec = sys::avcodec_find_decoder(id);
+            if codec.is_null() {
+                return Err(Error(sys::AVERROR(libc::ENOSYS)));
+            }
+            let ctx = sys::avcodec_alloc_context3(codec);
+            let d = Decoder { ctx, hw: None, hw_name: None };
+            (*ctx).pkt_timebase = AVRational { num: 1, den: 1000 };
+            let mut o = Dict::new();
+            for (k, v) in options {
+                o.set(k, v);
+            }
+            check(sys::avcodec_open2(ctx, codec, o.as_mut()))?;
+            Ok(d)
+        }
+    }
     /// True once the hardware path turned out to be unusable for this stream.
     pub fn hw_failed(&self) -> bool {
         self.hw.as_ref().is_some_and(|h| h.failed.load(Ordering::Relaxed))
@@ -754,6 +916,19 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { sys::avcodec_free_context(&mut self.ctx) }
     }
+}
+
+pub enum SubItem {
+    /// An event line without its timing: `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
+    Ass(String),
+    Bitmap { x: i32, y: i32, w: usize, h: usize, rgba: Vec<u8> },
+}
+/// Decoded subtitle; times are relative to the packet.
+pub struct Subtitle {
+    pub start: f64,
+    /// `None`: until the next one replaces it.
+    pub end: Option<f64>,
+    pub items: Vec<SubItem>,
 }
 
 // ---------------------------------------------------------------- audio resampling
@@ -1136,4 +1311,195 @@ pub fn decode_image(data: &[u8]) -> Result<Frame> {
         let _ = d.send(None);
         d.receive()
     }
+}
+
+pub fn has_protocol(name: &str) -> bool {
+    let u = c(&format!("{name}:"));
+    let p = cstr(unsafe { sys::avio_find_protocol_name(u.as_ptr()) });
+    p == name
+}
+
+// ---------------------------------------------------------------- output files
+
+pub struct Muxer {
+    ctx: *mut sys::AVFormatContext,
+    started: bool,
+    int: Arc<Interrupt>,
+}
+unsafe impl Send for Muxer {}
+
+impl Muxer {
+    pub fn create(url: &str, format: Option<&str>, int: Arc<Interrupt>) -> Result<Muxer> {
+        init();
+        unsafe {
+            let mut ctx = ptr::null_mut();
+            let f = format.map(c);
+            check(sys::avformat_alloc_output_context2(&mut ctx, ptr::null_mut(), f.as_ref().map_or(ptr::null(), |f| f.as_ptr()), c(url).as_ptr()))?;
+            (*ctx).interrupt_callback = sys::AVIOInterruptCB { callback: Some(interrupt_cb), opaque: Arc::as_ptr(&int) as *mut c_void };
+            Ok(Muxer { ctx, started: false, int })
+        }
+    }
+    pub fn raw(&self) -> &sys::AVFormatContext {
+        unsafe { &*self.ctx }
+    }
+    pub fn format_name(&self) -> String {
+        unsafe { cstr((*self.raw().oformat).name) }
+    }
+    pub fn wants_global_header(&self) -> bool {
+        unsafe { (*self.raw().oformat).flags & sys::AVFMT_GLOBALHEADER != 0 }
+    }
+    pub fn accepts(&self, id: AVCodecID) -> bool {
+        unsafe { sys::avformat_query_codec(self.raw().oformat, id, 0) != 0 }
+    }
+    fn new_stream(&mut self) -> Result<*mut sys::AVStream> {
+        let st = unsafe { sys::avformat_new_stream(self.ctx, ptr::null()) };
+        if st.is_null() { Err(no_mem()) } else { Ok(st) }
+    }
+    /// Adds a stream whose packets are copied unchanged.
+    pub fn add_copy(&mut self, from: &sys::AVStream) -> Result<usize> {
+        let st = self.new_stream()?;
+        unsafe {
+            check(sys::avcodec_parameters_copy((*st).codecpar, from.codecpar))?;
+            (*(*st).codecpar).codec_tag = 0;
+            (*st).time_base = from.time_base;
+            (*st).sample_aspect_ratio = from.sample_aspect_ratio;
+            (*st).avg_frame_rate = from.avg_frame_rate;
+            (*st).disposition = from.disposition;
+            sys::av_dict_copy(&mut (*st).metadata, from.metadata, 0);
+            Ok((*st).index as usize)
+        }
+    }
+    pub fn add_encoder(&mut self, e: &Encoder, meta: &[(String, String)]) -> Result<usize> {
+        let st = self.new_stream()?;
+        unsafe {
+            check(sys::avcodec_parameters_from_context((*st).codecpar, e.ctx))?;
+            (*st).time_base = (*e.ctx).time_base;
+            (*st).avg_frame_rate = (*e.ctx).framerate;
+            (*st).sample_aspect_ratio = (*e.ctx).sample_aspect_ratio;
+            for (k, v) in meta {
+                sys::av_dict_set(&mut (*st).metadata, c(k).as_ptr(), c(v).as_ptr(), 0);
+            }
+            Ok((*st).index as usize)
+        }
+    }
+    pub fn set_metadata(&mut self, meta: &[(String, String)]) {
+        for (k, v) in meta {
+            unsafe { sys::av_dict_set(&mut (*self.ctx).metadata, c(k).as_ptr(), c(v).as_ptr(), 0) };
+        }
+    }
+    pub fn start(&mut self, options: &[(String, String)]) -> Result<()> {
+        unsafe {
+            let mut d = Dict::from(options);
+            if (*self.raw().oformat).flags & sys::AVFMT_NOFILE == 0 {
+                let url = self.raw().url;
+                let cb = (*self.ctx).interrupt_callback;
+                check(sys::avio_open2(&mut (*self.ctx).pb, url, sys::AVIO_FLAG_WRITE, &cb, d.as_mut()))?;
+            }
+            check(sys::avformat_write_header(self.ctx, d.as_mut()))?;
+            self.started = true;
+            Ok(())
+        }
+    }
+    /// Writes a packet whose timestamps are in `tb`.
+    pub fn write(&mut self, mut p: Packet, stream: usize, tb: AVRational) -> Result<()> {
+        unsafe {
+            let st = *self.raw().streams.add(stream);
+            sys::av_packet_rescale_ts(p.as_ptr(), tb, (*st).time_base);
+            p.raw_mut().stream_index = stream as c_int;
+            p.raw_mut().pos = -1;
+            check(sys::av_interleaved_write_frame(self.ctx, p.as_ptr())).map(|_| ())
+        }
+    }
+    pub fn finish(mut self) -> Result<()> {
+        self.close()
+    }
+    fn close(&mut self) -> Result<()> {
+        let mut r = Ok(());
+        unsafe {
+            if std::mem::take(&mut self.started) {
+                // The trailer must be written even when the job was cancelled.
+                self.int.abort.store(false, Ordering::Relaxed);
+                self.int.arm(Some(Duration::from_secs(10)));
+                r = check(sys::av_write_trailer(self.ctx)).map(|_| ());
+            }
+            if !self.raw().pb.is_null() && (*self.raw().oformat).flags & sys::AVFMT_NOFILE == 0 {
+                let r2 = check(sys::avio_closep(&mut (*self.ctx).pb)).map(|_| ());
+                r = r.and(r2);
+            }
+        }
+        r
+    }
+}
+impl Drop for Muxer {
+    fn drop(&mut self) {
+        let _ = self.close();
+        unsafe { sys::avformat_free_context(self.ctx) }
+    }
+}
+
+pub struct Encoder {
+    pub ctx: *mut sys::AVCodecContext,
+}
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    /// Allocates an encoder; `setup` fills in size, format and rate before it is opened.
+    pub fn open(name: &str, options: &[(String, String)], global_header: bool, setup: impl FnOnce(&mut sys::AVCodecContext)) -> Result<Encoder> {
+        unsafe {
+            let codec = sys::avcodec_find_encoder_by_name(c(name).as_ptr());
+            if codec.is_null() {
+                return Err(Error(sys::AVERROR(libc::ENOSYS)));
+            }
+            let e = Encoder { ctx: sys::avcodec_alloc_context3(codec) };
+            if e.ctx.is_null() {
+                return Err(no_mem());
+            }
+            setup(&mut *e.ctx);
+            if global_header {
+                (*e.ctx).flags |= sys::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+            }
+            (*e.ctx).strict_std_compliance = -2;
+            let mut d = Dict::from(options);
+            check(sys::avcodec_open2(e.ctx, codec, d.as_mut()))?;
+            Ok(e)
+        }
+    }
+    pub fn raw(&self) -> &sys::AVCodecContext {
+        unsafe { &*self.ctx }
+    }
+    pub fn send(&mut self, f: Option<&Frame>) -> Result<()> {
+        check(unsafe { sys::avcodec_send_frame(self.ctx, f.map_or(ptr::null(), |f| f.as_ptr())) }).map(|_| ())
+    }
+    pub fn receive(&mut self) -> Result<Packet> {
+        let p = Packet::new();
+        check(unsafe { sys::avcodec_receive_packet(self.ctx, p.as_ptr()) })?;
+        Ok(p)
+    }
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { sys::avcodec_free_context(&mut self.ctx) }
+    }
+}
+
+/// Values an encoder accepts for pixel format, sample format or sample rate; empty means any.
+fn supported<T: Copy>(name: &str, what: sys::AVCodecConfig) -> Vec<T> {
+    unsafe {
+        let codec = sys::avcodec_find_encoder_by_name(c(name).as_ptr());
+        let mut p = ptr::null();
+        let mut n = 0;
+        if codec.is_null() || sys::avcodec_get_supported_config(ptr::null(), codec, what, 0, &mut p, &mut n) < 0 || p.is_null() {
+            return vec![];
+        }
+        std::slice::from_raw_parts(p as *const T, n.max(0) as usize).to_vec()
+    }
+}
+pub fn encoder_pix_fmts(name: &str) -> Vec<AVPixelFormat> {
+    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT)
+}
+pub fn encoder_sample_fmts(name: &str) -> Vec<AVSampleFormat> {
+    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_SAMPLE_FORMAT)
+}
+pub fn encoder_rates(name: &str) -> Vec<c_int> {
+    supported(name, sys::AVCodecConfig::AV_CODEC_CONFIG_SAMPLE_RATE)
 }

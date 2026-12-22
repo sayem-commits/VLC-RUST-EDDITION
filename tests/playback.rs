@@ -1,0 +1,175 @@
+//! Plays real files from start to end and checks every picture and every sample.
+
+mod common;
+use common::*;
+use vlcr::engine::Event;
+use vlcr::settings::Settings;
+
+#[test]
+fn plays_every_picture_and_every_sample_in_sync() {
+    let f = make("full.mkv", &Spec { secs: 4.0, ..Default::default() });
+    let mut r = Rig::new("full");
+    r.open(&f);
+    assert!(r.run(8.0, |r| r.ended()), "never ended: {:?}", r.events);
+    assert_eq!(r.numbers(), (0..100).collect::<Vec<_>>());
+    // Pictures appear on time, and never before their time.
+    let worst = r.off[1..].iter().cloned().fold(0.0, f64::max);
+    assert!(r.off[1..].iter().all(|o| *o > -0.0005), "too early: {:?}", r.off);
+    assert!(worst < 0.012, "late by {worst}");
+    let s = r.sound(2);
+    let runs = runs(&s);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    // All but the fade at the very start is bit-exact.
+    assert!(runs[0].0 <= (RATE / 100) as i64 && runs[0].1 == 4 * RATE as i64 - 1, "{runs:?}");
+}
+
+#[test]
+fn seeks_land_exactly() {
+    let f = make("seek.mkv", &Spec { gop: 40, b_frames: 0, ..Default::default() });
+    let mut r = Rig::new("seek");
+    r.open(&f);
+    assert!(r.run(3.0, |r| r.shown.len() > 5));
+    for t in [3.5, 1.013, 5.2, 0.0, 2.99] {
+        r.shown.clear();
+        r.p.seek(t, true);
+        assert!(r.run(3.0, |r| r.shown.len() > 5), "seek to {t}: {:?}", r.shown);
+        let first = (t * 25.0f64 + 1e-6).floor() as u32;
+        assert_eq!(r.numbers()[..5], (first..first + 5).collect::<Vec<_>>()[..], "seek to {t}");
+    }
+    let s = r.sound(2);
+    let runs = runs(&s);
+    assert_eq!(runs.len(), 6, "{runs:?}");
+    for (r, t) in runs[1..].iter().zip([3.5, 1.013, 5.2, 0.0, 2.99]) {
+        let want = (t * RATE as f64) as i64;
+        // The first samples are faded in and cannot be read.
+        assert!(r.0 >= want && r.0 - want < RATE as i64 / 100, "sound after seeking to {t} starts at {}", r.0 as f64 / RATE as f64);
+    }
+}
+
+#[test]
+fn fast_seeks_start_at_keyframes_in_sync() {
+    let f = make("fast.mkv", &Spec { gop: 50, ..Default::default() });
+    let mut r = Rig::new("fast");
+    r.open(&f);
+    assert!(r.run(3.0, |r| r.shown.len() > 2));
+    r.shown.clear();
+    r.p.seek(3.3, false);
+    assert!(r.run(3.0, |r| r.shown.len() > 5));
+    assert_eq!(r.numbers()[..3], [50, 51, 52]);
+    let s = r.sound(2);
+    let last = *runs(&s).last().unwrap();
+    // The packet that spans the keyframe may lie before it in the file.
+    assert!((96000..96000 + 1024 + 384).contains(&last.0), "{last:?}");
+}
+
+#[test]
+fn stepping_and_pausing() {
+    let f = make("step.mkv", &Spec { gop: 30, ..Default::default() });
+    let mut r = Rig::new("step");
+    r.open(&f);
+    assert!(r.run(3.0, |r| r.shown.len() > 10));
+    r.p.set_paused(true);
+    r.run(0.1, |_| false);
+    let n = r.shown.len();
+    r.run(0.3, |_| false);
+    assert_eq!(r.shown.len(), n, "pictures change while paused");
+    let at = r.shown.last().unwrap().1;
+    for k in 1..=3 {
+        r.p.step(1);
+        r.run(0.15, |_| false);
+        assert_eq!(r.shown.last().unwrap().1, at + k);
+    }
+    for k in 1..=4 {
+        r.p.step(-1);
+        r.run(0.4, |_| false);
+        assert_eq!(r.shown.last().unwrap().1, at + 3 - k, "step back {k}");
+    }
+    r.shown.clear();
+    r.p.set_paused(false);
+    r.run(0.5, |_| false);
+    let n = r.numbers();
+    assert!(n[0].abs_diff(at) <= 1 && n.windows(2).all(|w| w[1] == w[0] + 1), "after stepping: {n:?}, paused at {at}");
+}
+
+#[test]
+fn tracks_follow_each_other_without_a_gap() {
+    let a = make("gap1.flac", &Spec { video: None, audio: Some("flac"), secs: 1.5, ..Default::default() });
+    let b = make("gap2.flac", &Spec { video: None, audio: Some("flac"), secs: 1.5, first_sample: 72000, ..Default::default() });
+    let mut r = Rig::new("gap");
+    r.open(&a);
+    assert!(r.run(2.0, |r| r.p.is_ready()));
+    r.p.preload(7, source(&b));
+    assert!(r.run(6.0, |r| r.ended()), "{:?}", r.events);
+    let adv = r.events.iter().position(|e| *e == Event::Advanced(7)).expect("no hand-over");
+    assert!(r.events[..adv].iter().all(|e| *e != Event::Ended));
+    let s = r.sound(2);
+    let runs = runs(&s);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].1, 143999);
+}
+
+#[test]
+fn speed_changes_keep_picture_and_sound_together() {
+    let f = make("speed.mkv", &Spec { secs: 6.0, ..Default::default() });
+    let mut r = Rig::new("speed");
+    r.open(&f);
+    assert!(r.run(3.0, |r| r.shown.len() > 5));
+    r.p.set_speed(2.0);
+    r.run(0.5, |_| false);
+    let (t0, p0) = (std::time::Instant::now(), r.p.position());
+    r.off.clear();
+    r.run(1.0, |_| false);
+    let v = (r.p.position() - p0) / t0.elapsed().as_secs_f64();
+    assert!((v - 2.0).abs() < 0.03, "speed {v}");
+    assert!(r.off.iter().all(|o| *o < 0.03 && *o > -0.001), "{:?}", r.off);
+    r.p.set_speed(0.5);
+    r.run(0.4, |_| false);
+    let (t0, p0) = (std::time::Instant::now(), r.p.position());
+    r.run(1.0, |_| false);
+    let v = (r.p.position() - p0) / t0.elapsed().as_secs_f64();
+    assert!((v - 0.5).abs() < 0.02, "speed {v}");
+}
+
+#[test]
+fn a_loop_between_two_points() {
+    let f = make("loop.mkv", &Spec::default());
+    let mut r = Rig::new("loop");
+    r.open(&f);
+    assert!(r.run(3.0, |r| r.p.is_ready()));
+    r.p.set_loop_ab(Some(1.0), Some(1.4));
+    r.p.seek(1.0, true);
+    r.run(0.2, |_| false);
+    r.shown.clear();
+    r.run(1.6, |_| false);
+    let n = r.numbers();
+    assert!(n.iter().all(|x| (25..=35).contains(x)), "{n:?}");
+    assert!(n.iter().filter(|x| **x == 25).count() >= 2, "{n:?}");
+}
+
+#[test]
+fn video_without_sound_and_sound_without_video() {
+    let f = make("mute.mp4", &Spec { audio: None, secs: 1.0, b_frames: 2, ..Default::default() });
+    let mut r = Rig::new("mute");
+    r.open(&f);
+    let t0 = std::time::Instant::now();
+    assert!(r.run(4.0, |r| r.ended()), "{:?}", r.events);
+    assert!((t0.elapsed().as_secs_f64() - 1.0).abs() < 0.3, "took {:?}", t0.elapsed());
+    assert_eq!(r.numbers(), (0..25).collect::<Vec<_>>());
+    let f = make("only.wav", &Spec { video: None, secs: 1.0, ..Default::default() });
+    let mut r = Rig::new("only");
+    r.open(&f);
+    assert!(r.run(4.0, |r| r.ended()));
+    assert_eq!(runs(&r.sound(2))[0].1, 47999);
+}
+
+#[test]
+fn problems_are_reported() {
+    let bad = dir().join("bad.mp4");
+    std::fs::write(&bad, vec![7u8; 5000]).unwrap();
+    let mut r = Rig::with("bad", Settings::default());
+    for f in [bad, dir().join("missing.mkv")] {
+        r.events.clear();
+        r.open(&f);
+        assert!(r.run(3.0, |r| r.events.iter().any(|e| matches!(e, Event::Failed(_)))), "{:?}", r.events);
+    }
+}

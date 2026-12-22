@@ -10,7 +10,8 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use stretch::{Stretcher, VarRate};
 
@@ -74,6 +75,7 @@ pub struct Sink {
     /// False when no usable sound device exists and time is only simulated.
     pub audible: bool,
     ring: Ring,
+    owner: Mutex<u64>,
     write: AtomicU64,
     read: AtomicU64,
     flush_to: AtomicU64,
@@ -105,6 +107,7 @@ impl Sink {
             device,
             audible,
             ring: Ring { buf: (0..frames as usize * channels).map(|_| UnsafeCell::new(0.0)).collect(), frames },
+            owner: Mutex::new(0),
             write: AtomicU64::new(0),
             read: AtomicU64::new(0),
             flush_to: AtomicU64::new(0),
@@ -139,68 +142,25 @@ impl Sink {
         self.ratio.store(r.to_bits(), Relaxed);
     }
     pub fn set_params(&self, p: DspParams) {
-        *self.params.lock().unwrap() = p;
+        *self.params.lock() = p;
     }
-    /// Drops everything written so far; what was playing fades out.
-    pub fn flush(&self) {
-        let w = self.write.load(Relaxed);
-        self.eos.store(u64::MAX, Release);
-        self.marks.lock().unwrap().clear();
-        self.flush_to.store(w, Release);
-        *self.smooth.lock().unwrap() = None;
-    }
-    /// The next frame written belongs to time `media` of `session`.
-    pub fn mark(&self, session: u64, media: f64) {
-        self.eos.store(u64::MAX, Release);
-        let frame = self.write.load(Relaxed);
-        self.marks.lock().unwrap().push_back(Mark { frame, media, session });
-    }
-    /// Declares that nothing follows. Time keeps running past the end.
-    pub fn end(&self) {
-        self.eos.store(self.write.load(Relaxed), Release);
+    /// Takes over writing. Whoever wrote before is refused from now on.
+    pub fn claim(self: &Arc<Self>) -> Writer {
+        let mut o = self.owner.lock();
+        *o += 1;
+        Writer { sink: self.clone(), token: *o }
     }
     pub fn buffered(&self) -> f64 {
         let r = self.read.load(Acquire).max(self.flush_to.load(Acquire));
-        self.write.load(Relaxed).saturating_sub(r) as f64 / self.rate as f64
+        self.write.load(Acquire).saturating_sub(r) as f64 / self.rate as f64
     }
-    /// True once all that was written has been taken by the device.
+    /// True once everything that was written has been heard to the last sample.
     pub fn drained(&self) -> bool {
-        self.read.load(Acquire) >= self.write.load(Relaxed)
+        let w = self.write.load(Acquire);
+        self.read.load(Acquire) >= w && self.heard().is_none_or(|h| h.0 >= w as f64)
     }
     pub fn latency(&self) -> f64 {
         self.latency_us.load(Relaxed) as f64 / 1e6
-    }
-
-    /// Writes interleaved frames, waiting for room. Returns false if `cancel` said to stop.
-    pub fn write(&self, data: &[f32], cancel: &dyn Fn() -> bool) -> bool {
-        let ch = self.channels;
-        let mut rest = data;
-        while !rest.is_empty() {
-            if cancel() {
-                return false;
-            }
-            let w = self.write.load(Relaxed);
-            let r = self.read.load(Acquire);
-            let speed = f64::from_bits(self.speed.load(Relaxed));
-            // Keep the buffer short at normal speed so that track switches feel instant.
-            let limit = ((0.3 * speed.max(1.0) * self.rate as f64) as u64).min(self.ring.frames);
-            let room = limit.saturating_sub(w - r);
-            if room == 0 {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let n = room.min((rest.len() / ch) as u64) as usize;
-            let mask = self.ring.frames - 1;
-            for (i, f) in rest[..n * ch].chunks_exact(ch).enumerate() {
-                let p = ((w + i as u64) & mask) as usize * ch;
-                for (c, v) in f.iter().enumerate() {
-                    unsafe { *self.ring.buf[p + c].get() = *v };
-                }
-            }
-            self.write.store(w + n as u64, Release);
-            rest = &rest[n * ch..];
-        }
-        true
     }
 
     fn publish(&self, pos0: f64, step: f64, heard_at: u64) {
@@ -241,7 +201,7 @@ impl Sink {
         let now = now_ns();
         let pos = {
             // Smooth out jitter in callback timing without adding lag.
-            let mut s = self.smooth.lock().unwrap();
+            let mut s = self.smooth.lock();
             let p = match *s {
                 Some((t, p, st)) if st == step.to_bits() && now.saturating_sub(t) < 500_000_000 => {
                     let dt = (now - t) as f64 / 1e9;
@@ -258,12 +218,83 @@ impl Sink {
         if pos + 1.0 < self.flush_to.load(Acquire) as f64 {
             return None;
         }
-        let mut m = self.marks.lock().unwrap();
+        let mut m = self.marks.lock();
         while m.len() > 1 && m[1].frame as f64 <= pos {
             m.pop_front();
         }
         let f = m.front()?;
         (pos + 1.0 >= f.frame as f64).then(|| (f.session, f.media + (pos - f.frame as f64) / self.rate as f64))
+    }
+}
+
+/// The right to write to a sink. Only the latest claim is honoured, so the ring always has
+/// exactly one writer.
+pub struct Writer {
+    pub sink: Arc<Sink>,
+    token: u64,
+}
+
+impl Writer {
+    fn own<R>(&self, f: impl FnOnce(&Sink) -> R) -> Option<R> {
+        let o = self.sink.owner.lock();
+        (*o == self.token).then(|| f(&self.sink))
+    }
+    pub fn is_owner(&self) -> bool {
+        *self.sink.owner.lock() == self.token
+    }
+    /// Drops everything written so far; what was playing fades out.
+    pub fn flush(&self) {
+        self.own(|s| {
+            s.eos.store(u64::MAX, Release);
+            s.marks.lock().clear();
+            s.flush_to.store(s.write.load(Relaxed), Release);
+            *s.smooth.lock() = None;
+        });
+    }
+    /// The next frame written belongs to time `media` of `session`.
+    pub fn mark(&self, session: u64, media: f64) {
+        self.own(|s| {
+            s.eos.store(u64::MAX, Release);
+            s.marks.lock().push_back(Mark { frame: s.write.load(Relaxed), media, session });
+        });
+    }
+    /// Declares that nothing follows. Time keeps running past the end.
+    pub fn end(&self) {
+        self.own(|s| s.eos.store(s.write.load(Relaxed), Release));
+    }
+    /// Writes interleaved frames, waiting for room. Returns false if `cancel` said to stop.
+    pub fn write(&self, data: &[f32], cancel: &dyn Fn() -> bool) -> bool {
+        let ch = self.sink.channels;
+        let mut rest = data;
+        while !rest.is_empty() {
+            if cancel() {
+                return false;
+            }
+            let Some(n) = self.own(|s| {
+                let w = s.write.load(Relaxed);
+                let r = s.read.load(Acquire);
+                let speed = f64::from_bits(s.speed.load(Relaxed));
+                // Keep the buffer short at normal speed so that track switches feel instant.
+                let limit = ((0.3 * speed.max(1.0) * s.rate as f64) as u64).min(s.ring.frames);
+                let n = limit.saturating_sub(w - r).min((rest.len() / ch) as u64) as usize;
+                let mask = s.ring.frames - 1;
+                for (i, f) in rest[..n * ch].chunks_exact(ch).enumerate() {
+                    let p = ((w + i as u64) & mask) as usize * ch;
+                    for (c, v) in f.iter().enumerate() {
+                        unsafe { *s.ring.buf[p + c].get() = *v };
+                    }
+                }
+                s.write.store(w + n as u64, Release);
+                n
+            }) else {
+                return false;
+            };
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rest = &rest[n * ch..];
+        }
+        true
     }
 }
 
@@ -300,7 +331,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(sink: Arc<Sink>) -> Self {
         let (rate, ch) = (sink.rate, sink.channels);
-        let params = *sink.params.lock().unwrap();
+        let params = *sink.params.lock();
         let mut stretch = Stretcher::new(rate, ch);
         stretch.reserve(65536);
         let mut chain = Chain::new(rate, ch);
@@ -444,7 +475,7 @@ impl Renderer {
         let ch = self.sink.channels;
         let rate = self.sink.rate as f64;
         let total = out.len() / ch;
-        if let Ok(p) = self.sink.params.try_lock() {
+        if let Some(p) = self.sink.params.try_lock() {
             self.params = *p;
         }
         let speed = f64::from_bits(self.sink.speed.load(Relaxed)).max(0.05);
@@ -469,6 +500,11 @@ impl Renderer {
             let flushing = self.sink.read.load(Relaxed) < flush;
             let eos = self.sink.eos.load(Acquire);
             let ended = eos != u64::MAX && self.sink.read.load(Relaxed) >= eos && !flushing;
+            if eos == u64::MAX && self.past_end != 0.0 {
+                // Another programme follows directly; its marks count from the real position.
+                self.past_end = 0.0;
+                pos0 = None;
+            }
             let switching = self.mode != want && (self.mode == Mode::Pitch || want == Mode::Pitch);
             let hold = flushing || switching || self.sink.paused.load(Acquire);
             if self.env <= 0.0 {
@@ -710,17 +746,23 @@ fn device_thread(rx: Receiver<Cmd>) {
     }
 }
 
-fn open_null(rate: u32, ch: usize) -> (Arc<Sink>, Running) {
-    let sink = Sink::new(rate.max(8000), ch, "No sound output".into(), false);
+/// Runs a renderer in real time without a device. The samples go to `out`, if given.
+fn run_clocked(sink: Arc<Sink>, mut out: Option<WavFile>) -> Running {
     let quit = Arc::new(AtomicBool::new(false));
-    let (s, q) = (sink.clone(), quit.clone());
+    let q = quit.clone();
     let _ = std::thread::Builder::new().name("audio-null".into()).spawn(move || {
-        let mut r = Renderer::new(s.clone());
-        let n = s.rate as usize / 100;
-        let mut buf = vec![0f32; n * s.channels];
+        let mut r = Renderer::new(sink.clone());
+        let n = sink.rate as usize / 100;
+        let mut buf = vec![0f32; n * sink.channels];
         let mut next = Instant::now();
         while !q.load(Relaxed) {
             r.render(&mut buf, 0.01);
+            if let Some(f) = &mut out
+                && let Err(e) = f.write(&buf)
+            {
+                log::warn!("cannot write the sound file: {e}");
+                out = None;
+            }
             next += Duration::from_millis(10);
             let now = Instant::now();
             if next > now {
@@ -730,12 +772,70 @@ fn open_null(rate: u32, ch: usize) -> (Arc<Sink>, Running) {
             }
         }
     });
-    (sink, Running::Null(quit))
+    Running::Null(quit)
+}
+
+fn open_null(rate: u32, ch: usize) -> (Arc<Sink>, Running) {
+    let sink = Sink::new(rate.max(8000), ch, "No sound output".into(), false);
+    (sink.clone(), run_clocked(sink, None))
+}
+
+/// Prefix of device names that write the sound to a WAV file instead of playing it.
+pub const FILE_DEVICE: &str = "file:";
+
+fn open_file(req: &Request, path: &str) -> std::io::Result<(Arc<Sink>, Running)> {
+    let rate = if req.rate != 0 { req.rate } else { req.source_rate.max(8000) };
+    let ch = if req.channels != 0 { req.channels.min(dsp::MAX_CH) } else { req.source_channels.clamp(1, dsp::MAX_CH) };
+    let out = WavFile::create(path, rate, ch)?;
+    let sink = Sink::new(rate, ch, format!("File {path}"), true);
+    Ok((sink.clone(), run_clocked(sink, Some(out))))
+}
+
+/// 32-bit float WAV.
+struct WavFile {
+    f: std::io::BufWriter<std::fs::File>,
+    bytes: u32,
+}
+
+impl WavFile {
+    fn create(path: &str, rate: u32, ch: usize) -> std::io::Result<WavFile> {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let block = ch as u32 * 4;
+        f.write_all(b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0\x03\0")?;
+        f.write_all(&(ch as u16).to_le_bytes())?;
+        f.write_all(&rate.to_le_bytes())?;
+        f.write_all(&(rate * block).to_le_bytes())?;
+        f.write_all(&(block as u16).to_le_bytes())?;
+        f.write_all(b"\x20\0data\xff\xff\xff\xff")?;
+        Ok(WavFile { f, bytes: 0 })
+    }
+    fn write(&mut self, x: &[f32]) -> std::io::Result<()> {
+        use std::io::Write;
+        for v in x {
+            self.f.write_all(&v.to_le_bytes())?;
+        }
+        self.bytes = self.bytes.saturating_add(x.len() as u32 * 4);
+        Ok(())
+    }
+}
+
+impl Drop for WavFile {
+    fn drop(&mut self) {
+        use std::io::{Seek, SeekFrom, Write};
+        for (at, v) in [(4, self.bytes.saturating_add(36)), (40, self.bytes)] {
+            let _ = self.f.seek(SeekFrom::Start(at)).and_then(|_| self.f.write_all(&v.to_le_bytes()));
+        }
+        let _ = self.f.flush();
+    }
 }
 
 type AnyError = Box<dyn std::error::Error + Send + Sync>;
 
 fn open_device(req: &Request) -> Result<(Arc<Sink>, Running), AnyError> {
+    if let Some(p) = req.device.as_deref().and_then(|d| d.strip_prefix(FILE_DEVICE)) {
+        return Ok(open_file(req, p)?);
+    }
     quiet_alsa();
     let host = cpal::default_host();
     let mut dev = None;
@@ -906,9 +1006,10 @@ mod tests {
     #[test]
     fn plays_exactly_what_was_written() {
         let s = Sink::new(48000, 2, String::new(), false);
-        s.mark(1, 10.0);
+        let w = s.claim();
+        w.mark(1, 10.0);
         let src = tone(9600, 0);
-        assert!(s.write(&src, &|| false));
+        assert!(w.write(&src, &|| false));
         let mut r = Renderer::new(s.clone());
         let mut out = vec![];
         pump(&mut r, 4800, &mut out);
@@ -924,13 +1025,14 @@ mod tests {
     #[test]
     fn pauses_seeks_and_speed_changes_never_click() {
         let s = Sink::new(48000, 2, String::new(), false);
-        s.mark(1, 0.0);
+        let w = s.claim();
+        w.mark(1, 0.0);
         let mut r = Renderer::new(s.clone());
         let mut out = vec![];
         let mut at = 0;
         for i in 0..400 {
             while s.buffered() < 0.25 {
-                s.write(&tone(480, at), &|| false);
+                w.write(&tone(480, at), &|| false);
                 at += 480;
             }
             match i % 40 {
@@ -941,8 +1043,8 @@ mod tests {
                 22 => {
                     // A seek: the waveform restarts at another phase.
                     at += 77777;
-                    s.flush();
-                    s.mark(1, 0.0);
+                    w.flush();
+                    w.mark(1, 0.0);
                 }
                 26 => s.set_speed(1.0, 3.0, true),
                 32 => s.set_speed(1.0, 0.0, true),
@@ -962,14 +1064,15 @@ mod tests {
     #[test]
     fn running_dry_decays_smoothly_and_recovers() {
         let s = Sink::new(48000, 2, String::new(), false);
-        s.mark(1, 0.0);
-        s.write(&tone(3000, 0), &|| false);
+        let w = s.claim();
+        w.mark(1, 0.0);
+        w.write(&tone(3000, 0), &|| false);
         let mut r = Renderer::new(s.clone());
         let mut out = vec![];
         pump(&mut r, 9600, &mut out);
         assert_eq!(s.underruns.load(Relaxed), 1);
         assert_eq!(out[out.len() - 1], 0.0);
-        s.write(&tone(4800, 3000), &|| false);
+        w.write(&tone(4800, 3000), &|| false);
         pump(&mut r, 2400, &mut out);
         assert!(biggest_step(&out) < 0.03, "{}", biggest_step(&out));
         assert!(out[out.len() - 960..].iter().any(|x| x.abs() > 0.4));
@@ -978,10 +1081,11 @@ mod tests {
     #[test]
     fn clock_follows_marks_and_runs_past_the_end() {
         let s = Sink::new(48000, 2, String::new(), false);
+        let w = s.claim();
         assert!(s.position().is_none());
-        s.mark(7, 100.0);
-        s.write(&tone(4800, 0), &|| false);
-        s.end();
+        w.mark(7, 100.0);
+        w.write(&tone(4800, 0), &|| false);
+        w.end();
         let mut r = Renderer::new(s.clone());
         let mut out = vec![];
         pump(&mut r, 2400, &mut out);
@@ -992,21 +1096,44 @@ mod tests {
         pump(&mut r, 24000, &mut out);
         let t = s.position().unwrap().1;
         assert!((t - 100.54).abs() < 0.03, "{t}");
-        s.flush();
+        w.flush();
         assert!(s.position().is_none());
+    }
+
+    #[test]
+    fn a_new_writer_shuts_out_the_old_one() {
+        let s = Sink::new(48000, 2, String::new(), false);
+        let a = s.claim();
+        a.mark(1, 0.0);
+        assert!(a.write(&tone(100, 0), &|| false));
+        let b = s.claim();
+        assert!(!a.write(&tone(100, 0), &|| false));
+        a.flush();
+        a.end();
+        assert_eq!(s.write.load(Relaxed), 100);
+        assert_eq!(s.eos.load(Relaxed), u64::MAX);
+        // Gapless: the next programme follows without a break.
+        b.mark(2, 0.0);
+        assert!(b.write(&tone(4800, 100), &|| false));
+        let mut r = Renderer::new(s.clone());
+        let mut out = vec![];
+        pump(&mut r, 2400, &mut out);
+        assert_eq!(s.position().unwrap().0, 2);
+        assert!(biggest_step(&out) < 0.02);
     }
 
     #[test]
     fn double_speed_consumes_twice_the_input() {
         let s = Sink::new(48000, 2, String::new(), false);
-        s.mark(1, 0.0);
+        let w = s.claim();
+        w.mark(1, 0.0);
         s.set_speed(2.0, 0.0, true);
         let mut r = Renderer::new(s.clone());
         let mut out = vec![];
         let mut at = 0;
         for _ in 0..100 {
             while s.buffered() < 0.2 {
-                s.write(&tone(480, at), &|| false);
+                w.write(&tone(480, at), &|| false);
                 at += 480;
             }
             pump(&mut r, 480, &mut out);

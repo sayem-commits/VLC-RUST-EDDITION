@@ -1,6 +1,11 @@
 //! Subtitle tracks: collecting events from the media file, from separate files and from
 //! closed captions.
 
+pub mod ass;
+pub mod fonts;
+pub mod overlay;
+pub mod render;
+
 use crate::engine::info::{Kind, StreamInfo, codec_label, language_name};
 use crate::ff::{self, Decoder, DecoderOptions, Input, Packet, SubItem, sys};
 use std::collections::VecDeque;

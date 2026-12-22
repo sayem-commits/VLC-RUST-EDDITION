@@ -79,6 +79,8 @@ pub struct Session {
     pub clock: Clock,
     pub frames: FrameQueue,
     pub subs: Mutex<Store>,
+    /// Fonts that came with the media.
+    pub fonts: Mutex<Vec<Vec<u8>>>,
     pub stats: Stats,
     pub(super) state: Mutex<State>,
     pub(super) info: OnceLock<Arc<MediaInfo>>,
@@ -130,6 +132,7 @@ impl Session {
             clock: Clock::new(speed, paused, delay),
             frames: FrameQueue::default(),
             subs: Mutex::default(),
+            fonts: Mutex::default(),
             stats: Stats::default(),
             state: Mutex::new(State::Opening),
             info: OnceLock::new(),

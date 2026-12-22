@@ -7,6 +7,7 @@ pub mod logging;
 pub mod playlist;
 pub mod settings;
 pub mod subtitle;
+pub mod video;
 
 /// Version of the player and of the FFmpeg it runs on.
 pub fn versions() -> String {

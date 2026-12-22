@@ -145,6 +145,7 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         return Err("there is nothing to play in this file".into());
     }
     let info = Arc::new(info);
+    *s.fonts.lock() = attached_fonts(&input);
     let _ = s.info.set(info.clone());
 
     let sel = Selection { video: pick_video(&input, &info), audio: pick_audio(&input, &info, &set) };
@@ -228,6 +229,24 @@ fn open(s: &Arc<Session>) -> Result<Demux, String> {
         let _ = std::thread::Builder::new().name("subtitles".into()).spawn(move || load_sidecars(&s2));
     }
     Ok(d)
+}
+
+/// Fonts stored in the file for its subtitles.
+fn attached_fonts(input: &Input) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    for i in 0..input.streams().len() {
+        let st = input.stream(i);
+        let par = unsafe { &*st.codecpar };
+        if par.codec_type != sys::AVMediaType::AVMEDIA_TYPE_ATTACHMENT || par.extradata.is_null() || par.extradata_size <= 0 {
+            continue;
+        }
+        let tag = |k: &str| ff::dict_items(st.metadata).into_iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|x| x.1.to_lowercase()).unwrap_or_default();
+        let (name, mime) = (tag("filename"), tag("mimetype"));
+        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| name.ends_with(e)) || mime.contains("font") {
+            out.push(unsafe { std::slice::from_raw_parts(par.extradata, par.extradata_size as usize) }.to_vec());
+        }
+    }
+    out
 }
 
 fn describe(e: ff::Error, net: bool) -> String {

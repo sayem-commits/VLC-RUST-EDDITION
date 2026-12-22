@@ -1046,6 +1046,23 @@ impl Drop for Resampler {
 
 // ---------------------------------------------------------------- picture scaling
 
+/// The formats that mean "full range" by their name alone.
+pub fn is_yuvj(f: AVPixelFormat) -> bool {
+    use AVPixelFormat::*;
+    matches!(f, AV_PIX_FMT_YUVJ420P | AV_PIX_FMT_YUVJ422P | AV_PIX_FMT_YUVJ444P | AV_PIX_FMT_YUVJ440P | AV_PIX_FMT_YUVJ411P)
+}
+
+fn is_rgb(f: AVPixelFormat) -> bool {
+    pix_desc(f).is_some_and(|d| d.flags & (sys::AV_PIX_FMT_FLAG_RGB | sys::AV_PIX_FMT_FLAG_PAL) as u64 != 0)
+}
+
+/// True if black is 0 rather than 16.
+pub fn full_range(f: &Frame) -> bool {
+    use sys::AVColorRange::*;
+    let r = f.raw().color_range;
+    is_yuvj(f.pix_fmt()) || r == AVCOL_RANGE_JPEG || (is_rgb(f.pix_fmt()) && r != AVCOL_RANGE_MPEG)
+}
+
 #[derive(Default)]
 pub struct Scaler {
     ctx: usize,
@@ -1054,6 +1071,11 @@ pub struct Scaler {
 impl Scaler {
     /// Converts `src` to `fmt` at `w`×`h`, keeping the source's colour matrix and range.
     pub fn convert(&mut self, src: &Frame, fmt: AVPixelFormat, w: i32, h: i32, flags: c_int) -> Result<Frame> {
+        self.convert_to(src, fmt, w, h, flags, None)
+    }
+
+    /// The same, with a colour matrix of its own for the result.
+    pub fn convert_to(&mut self, src: &Frame, fmt: AVPixelFormat, w: i32, h: i32, flags: c_int, matrix: Option<sys::AVColorSpace>) -> Result<Frame> {
         unsafe {
             let s = src.raw();
             let ctx = sys::sws_getCachedContext(
@@ -1075,18 +1097,34 @@ impl Scaler {
             }
             let mut out = Frame::video(fmt, w, h)?;
             check(sys::av_frame_copy_props(out.as_ptr(), src.as_ptr()))?;
-            let to_rgb = pix_desc(fmt).is_some_and(|d| d.flags & sys::AV_PIX_FMT_FLAG_RGB as u64 != 0);
-            let full = s.color_range == sys::AVColorRange::AVCOL_RANGE_JPEG;
-            let coef = sys::sws_getCoefficients(match s.colorspace {
-                sys::AVColorSpace::AVCOL_SPC_BT709 => 1,
-                sys::AVColorSpace::AVCOL_SPC_BT2020_NCL | sys::AVColorSpace::AVCOL_SPC_BT2020_CL => 9,
-                sys::AVColorSpace::AVCOL_SPC_UNSPECIFIED if s.height >= 700 => 1,
-                _ => 5,
-            });
-            sys::sws_setColorspaceDetails(ctx, coef, full as c_int, coef, (to_rgb || full) as c_int, 0, 1 << 16, 1 << 16);
+            let (from_rgb, to_rgb) = (is_rgb(src.pix_fmt()), is_rgb(fmt));
+            let full = full_range(src);
+            let to_full = to_rgb || is_yuvj(fmt) || (full && !from_rgb);
+            use sys::AVColorSpace as S;
+            let coef = |m: S| {
+                sys::sws_getCoefficients(match m {
+                    S::AVCOL_SPC_BT709 => 1,
+                    S::AVCOL_SPC_BT2020_NCL | S::AVCOL_SPC_BT2020_CL => 9,
+                    _ => 5,
+                })
+            };
+            let from = match s.colorspace {
+                S::AVCOL_SPC_UNSPECIFIED | S::AVCOL_SPC_RGB if s.height > 576 => S::AVCOL_SPC_BT709,
+                S::AVCOL_SPC_UNSPECIFIED | S::AVCOL_SPC_RGB => S::AVCOL_SPC_SMPTE170M,
+                m => m,
+            };
+            let to = matrix.unwrap_or(from);
+            sys::sws_setColorspaceDetails(ctx, coef(from), full as c_int, coef(to), to_full as c_int, 0, 1 << 16, 1 << 16);
+            let o = out.raw_mut();
+            if to_full {
+                o.color_range = sys::AVColorRange::AVCOL_RANGE_JPEG;
+            } else if from_rgb {
+                o.color_range = sys::AVColorRange::AVCOL_RANGE_MPEG;
+            }
             if to_rgb {
-                out.raw_mut().color_range = sys::AVColorRange::AVCOL_RANGE_JPEG;
-                out.raw_mut().colorspace = sys::AVColorSpace::AVCOL_SPC_RGB;
+                o.colorspace = S::AVCOL_SPC_RGB;
+            } else if from_rgb || matrix.is_some() {
+                o.colorspace = to;
             }
             out.raw_mut().width = w;
             out.raw_mut().height = h;
@@ -1236,10 +1274,8 @@ pub fn encode_image(src: &Frame, format: ImageFormat, quality: u8) -> Result<Vec
         if codec.is_null() {
             return Err(Error(sys::AVERROR(libc::ENOSYS)));
         }
-        let mut pic = Scaler::default().convert(src, fmt, src.width(), src.height(), SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT)?;
-        if let ImageFormat::Jpeg = format {
-            pic.raw_mut().color_range = sys::AVColorRange::AVCOL_RANGE_JPEG;
-        }
+        // JPEG files know only one matrix.
+        let mut pic = Scaler::default().convert_to(src, fmt, src.width(), src.height(), SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, Some(sys::AVColorSpace::AVCOL_SPC_SMPTE170M))?;
         let mut ctx = sys::avcodec_alloc_context3(codec);
         (*ctx).width = src.width();
         (*ctx).height = src.height();
@@ -1533,3 +1569,29 @@ mod accepted {
     }
 }
 pub use accepted::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_pictures_keep_their_colours() {
+        // Tall enough to be taken for HD.
+        let mut f = Frame::video(AVPixelFormat::AV_PIX_FMT_RGBA, 64, 720).unwrap();
+        let c = [[230u8, 40, 30, 255], [20, 200, 60, 255], [40, 50, 220, 255], [255, 255, 255, 255], [0, 0, 0, 255]];
+        let (d, st) = f.plane_mut(0, 720).unwrap();
+        for y in 0..720 {
+            for x in 0..64 {
+                d[y * st + x * 4..][..4].copy_from_slice(&c[y / 144]);
+            }
+        }
+        for (fmt, most) in [(ImageFormat::Png, 0), (ImageFormat::Jpeg, 3)] {
+            let back = decode_image(&encode_image(&f, fmt, 95).unwrap()).unwrap();
+            let px = Scaler::default().rgba(&back, 64, 720).unwrap();
+            for (i, want) in c.iter().enumerate() {
+                let got = &px[((i * 144 + 72) * 64 + 30) * 4..][..3];
+                assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= most), "{got:?} instead of {want:?}");
+            }
+        }
+    }
+}

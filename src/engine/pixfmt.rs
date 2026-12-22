@@ -27,6 +27,11 @@ pub struct Plan {
     pub depth: u8,
 }
 
+/// Length of a plane that is `shift` times halved.
+pub fn subsampled(n: i32, shift: u8) -> i32 {
+    (n + (1 << shift) - 1) >> shift
+}
+
 /// XYZ formats, as used by digital cinema. FFmpeg before 8.0 has no flag for them.
 fn is_xyz(d: &sys::AVPixFmtDescriptor) -> bool {
     ff::cstr(d.name).starts_with("xyz")

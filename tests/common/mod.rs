@@ -21,11 +21,13 @@ pub struct Spec {
     pub b_frames: i32,
     /// Number of the first sample, so that consecutive files can be told apart.
     pub first_sample: i64,
+    /// Silence with a short tone at this second, instead of numbered samples.
+    pub tone_at: Option<f64>,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0 }
+        Spec { fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, tone_at: None }
     }
 }
 
@@ -126,7 +128,14 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
             f.raw_mut().pts = at;
             let d = unsafe { std::slice::from_raw_parts_mut(f.raw_mut().data[0] as *mut i16, k as usize * 2) };
             for i in 0..k {
-                d[i as usize * 2..][..2].copy_from_slice(&code(at + i + s.first_sample));
+                let v = match s.tone_at {
+                    None => code(at + i + s.first_sample),
+                    Some(t) => {
+                        let u = (at + i) as f64 / RATE as f64 - t;
+                        [if (0.0..0.02).contains(&u) { ((u * 1000.0 * std::f64::consts::TAU).sin() * 16000.0) as i16 } else { 0 }; 2]
+                    }
+                };
+                d[i as usize * 2..][..2].copy_from_slice(&v);
             }
             e.send(Some(&f)).unwrap();
             pump(e, ai.unwrap(), &mut m);

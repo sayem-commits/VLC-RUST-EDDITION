@@ -552,6 +552,10 @@ fn step(outs: &mut [Out], i: usize, p: Option<&Packet>, sink: &mut Sink, global:
                     if t < zero - 1e-4 || end.is_some_and(|e| t >= e - 1e-4) {
                         continue;
                     }
+                    // The length counts too: without it, filters drop the last picture.
+                    let len = f.raw().duration as f64 * ff::q2d(tb);
+                    let len = if len > 0.0 { len } else { 1.0 / if v.source_fps > 0.0 { v.source_fps } else { 25.0 } };
+                    f.raw_mut().duration = (len * TB.den as f64).round() as i64;
                     f.raw_mut().pts = ((t - zero) * TB.den as f64).round() as i64;
                     f.raw_mut().pict_type = sys::AVPictureType::AV_PICTURE_TYPE_NONE;
                     video_in(v, Some(f), global, &mut made, pr)?;

@@ -892,7 +892,9 @@ impl App {
         add("Input", format!("{:.0} kbit/s", s.stats.bitrate.load(Relaxed) as f64 / 1000.0));
         add("Read ahead", format!("{:.1} s", s.read_ahead()));
         add("Errors", s.stats.decode_errors.load(Relaxed).to_string());
-        add("Drawing", self.screen.lock().driver.clone());
+        let screen = self.screen.lock();
+        add("Drawing", if screen.eased(self.set.scaler) { format!("simplified, {}", screen.driver) } else { screen.driver.clone() });
+        drop(screen);
         let r = Rect::from_min_size(area.min + vec2(16.0, BAR + 10.0), vec2(420.0f32.min(area.width() - 32.0), rows.len() as f32 * 19.0 + 18.0));
         ui.painter().rect_filled(r, 10.0, Color32::from_black_alpha(190));
         for (n, (a, b)) in rows.iter().enumerate() {

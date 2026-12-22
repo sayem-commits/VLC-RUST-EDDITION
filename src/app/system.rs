@@ -83,6 +83,8 @@ pub fn report_crash(what: &str) {
         use std::io::Write;
         // Not with a macro: what those print is kept back while a test runs.
         let _ = writeln!(std::io::stderr(), "\ncrash: {what}");
+        #[cfg(windows)]
+        crate::win::reported();
         return;
     }
     let what = what.to_string();
@@ -93,6 +95,8 @@ pub fn report_crash(what: &str) {
         let p = crate::settings::config_dir().join("crash.txt");
         let _ = std::fs::create_dir_all(crate::settings::config_dir());
         let saved = std::fs::write(&p, format!("{}\n\n{what}\n\nLast messages:\n{log}", crate::versions())).is_ok();
+        #[cfg(windows)]
+        crate::win::reported();
         let first = what.lines().next().unwrap_or_default();
         alert(&format!("The player has to stop because of a fault in the program.\n\n{first}{}", if saved { format!("\n\nMore about it is in {}", p.display()) } else { String::new() }));
     });
@@ -211,6 +215,7 @@ pub enum DriveKind {
     Disk,
     Stick,
     Disc,
+    AudioCd,
     Dvd,
     BluRay,
     Network,
@@ -228,6 +233,7 @@ impl Drive {
             DriveKind::Disk => super::icons::HARD_DRIVE,
             DriveKind::Stick => super::icons::USB,
             DriveKind::Network => super::icons::GLOBE,
+            DriveKind::AudioCd => super::icons::VINYL_RECORD,
             _ => super::icons::DISC,
         }
     }
@@ -252,6 +258,8 @@ pub fn look_for_drives(done: impl FnOnce() + Send + 'static) {
                 d.kind = DriveKind::Dvd;
             } else if d.path.join("BDMV").is_dir() {
                 d.kind = DriveKind::BluRay;
+            } else if d.kind == DriveKind::Disc && std::fs::read_dir(&d.path).into_iter().flatten().flatten().any(|e| crate::playlist::ext_of(&e.path()) == "cda") {
+                d.kind = DriveKind::AudioCd;
             }
         }
         *DRIVES.lock() = (v, false);

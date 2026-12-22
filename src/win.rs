@@ -1,5 +1,6 @@
-//! What only Windows has: sound, names of drives, reports of crashes, and what belongs to a window.
+//! What only Windows has: sound, discs, names of drives, reports of crashes, and what belongs to a window.
 
+pub mod disc;
 mod media;
 pub mod sound;
 mod taskbar;
@@ -10,12 +11,13 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use windows::Win32::Foundation::{EXCEPTION_STACK_OVERFLOW, HMODULE};
+use windows::Win32::Foundation::{EXCEPTION_STACK_OVERFLOW, HANDLE, HMODULE};
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, RtlCaptureStackBackTrace, SEM_FAILCRITICALERRORS, SetErrorMode, SetUnhandledExceptionFilter};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, INFINITE, SetEvent, Sleep, TerminateProcess, WaitForSingleObject};
 use windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::Win32::UI::Shell::{SHARD_PATHW, SHAddToRecentDocs, SetCurrentProcessExplicitAppUserModelID};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
@@ -133,9 +135,38 @@ pub fn list_drives() -> Vec<Drive> {
     v
 }
 
+/// Goes off when a crash is to be reported.
+static ALARM: AtomicIsize = AtomicIsize::new(0);
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// A crash may happen where everything else then waits for it, such as in the middle of handing out
+/// memory. The report would wait as well, forever. This ends the program in any case.
+fn start_last_resort() {
+    let Ok(e) = (unsafe { CreateEventW(None, true, false, None) }) else { return };
+    let e = e.0 as isize;
+    ALARM.store(e, Ordering::Release);
+    let _ = std::thread::Builder::new().name("last resort".into()).stack_size(1 << 16).spawn(move || unsafe {
+        WaitForSingleObject(HANDLE(e as *mut _), INFINITE);
+        Sleep(15_000);
+        if !REPORTED.load(Ordering::Acquire) {
+            let _ = TerminateProcess(GetCurrentProcess(), 3);
+        }
+    });
+}
+
+/// The report is written. Now there may be a dialog, which can stay for as long as the user likes.
+pub fn reported() {
+    REPORTED.store(true, Ordering::Release);
+}
+
 /// Keeps Windows from asking for a disc when an empty drive is looked at, and has faults outside of
 /// Rust code reported: without this, the window would just vanish.
 pub fn prepare() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if ONCE.is_completed() {
+        return;
+    }
+    ONCE.call_once(start_last_resort);
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);
         // The same name as in the shortcuts of the installer. Windows takes the title and the icon for
@@ -153,6 +184,7 @@ unsafe extern "system" fn fault(p: *const EXCEPTION_POINTERS) -> i32 {
     if BUSY.swap(true, Ordering::SeqCst) {
         return 1;
     }
+    let _ = unsafe { SetEvent(HANDLE(ALARM.load(Ordering::Acquire) as *mut _)) };
     let r = unsafe { *(*p).ExceptionRecord };
     let code = r.ExceptionCode;
     let mut text = format!("Fault {:08X} in {}", code.0, place(r.ExceptionAddress as usize));

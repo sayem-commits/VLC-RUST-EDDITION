@@ -162,6 +162,32 @@ fn shrinking_keeps_the_brightness() {
     }
 }
 
+/// The fast way may lose fine detail, but not the place or the colours of the picture.
+#[test]
+fn drawing_in_one_pass_is_close() {
+    let Some(s) = Screen::open(300, 180) else { return };
+    let mut r = Renderer::new(s.gl.clone()).unwrap();
+    let mut strain = vlcr::video::gl::Strain::default();
+    for (w, h) in [(1600, 960), (600, 360), (333, 200), (160, 96)] {
+        let src = rgb_frame(w, h, |x, y| blocks(x * 160 / w, y * 120 / h));
+        let f = Scaler::default().convert(&src, sys::AVPixelFormat::AV_PIX_FMT_YUV420P, w, h, SWS_BICUBIC | SWS_ACCURATE_RND).unwrap();
+        r.upload(&f).unwrap();
+        for fast in [false, true] {
+            draw(&s, &mut r, &fill(&s), &Quality { fast, ..Default::default() });
+            for (x, y) in (0..12).map(|i| (37 + i % 4 * 75, 30 + i / 4 * 60)) {
+                let d = diff(s.at(x, y), blocks(x as i32 * 160 / 300, y as i32 * 120 / 180));
+                assert!(d <= 4, "{w}x{h} fast {fast} at {x},{y}: off by {d}");
+            }
+        }
+        // With all the time in the world nothing is late.
+        for _ in 0..40 {
+            draw(&s, &mut r, &fill(&s), &Quality::default());
+            assert!(!strain.too_much(&s.gl));
+            unsafe { eframe::glow::HasContext::finish(&*s.gl) };
+        }
+    }
+}
+
 #[test]
 fn zooming_shows_the_same_picture() {
     let Some(s) = Screen::open(200, 150) else { return };

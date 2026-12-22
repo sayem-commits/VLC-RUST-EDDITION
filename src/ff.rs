@@ -462,42 +462,59 @@ unsafe extern "C" fn interrupt_cb(p: *mut c_void) -> c_int {
 pub struct Input {
     ctx: *mut sys::AVFormatContext,
     pub interrupt: Arc<Interrupt>,
-    mem: *mut sys::AVIOContext,
+    /// Set if it does not read by itself.
+    own: *mut sys::AVIOContext,
 }
 unsafe impl Send for Input {}
 
-struct Mem {
-    data: Vec<u8>,
-    pos: usize,
-}
-unsafe extern "C" fn mem_read(p: *mut c_void, buf: *mut u8, n: c_int) -> c_int {
-    let m = unsafe { &mut *(p as *mut Mem) };
-    let n = (n.max(0) as usize).min(m.data.len() - m.pos);
-    if n == 0 {
-        return sys::AVERROR_EOF;
+/// Anything that can be read like a file.
+pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
+
+unsafe extern "C" fn own_read(p: *mut c_void, buf: *mut u8, n: c_int) -> c_int {
+    let m = unsafe { &mut *(p as *mut Box<dyn ReadSeek>) };
+    match m.read(unsafe { std::slice::from_raw_parts_mut(buf, n.max(0) as usize) }) {
+        Ok(0) => sys::AVERROR_EOF,
+        Ok(n) => n as c_int,
+        Err(e) => {
+            log::warn!("reading failed: {e}");
+            sys::AVERROR(libc::EIO)
+        }
     }
-    unsafe { ptr::copy_nonoverlapping(m.data[m.pos..].as_ptr(), buf, n) };
-    m.pos += n;
-    n as c_int
 }
-unsafe extern "C" fn mem_seek(p: *mut c_void, off: i64, whence: c_int) -> i64 {
+unsafe extern "C" fn own_seek(p: *mut c_void, off: i64, whence: c_int) -> i64 {
+    use std::io::SeekFrom;
     const AVSEEK_SIZE: c_int = 0x10000;
-    let m = unsafe { &mut *(p as *mut Mem) };
-    let len = m.data.len() as i64;
-    let to = match whence & 0xffff {
-        _ if whence & AVSEEK_SIZE != 0 => return len,
-        0 => off,
-        1 => m.pos as i64 + off,
-        2 => len + off,
-        _ => return -1,
+    let m = unsafe { &mut *(p as *mut Box<dyn ReadSeek>) };
+    let r = if whence & AVSEEK_SIZE != 0 {
+        m.stream_position().and_then(|at| {
+            let n = m.seek(SeekFrom::End(0))?;
+            m.seek(SeekFrom::Start(at))?;
+            Ok(n)
+        })
+    } else {
+        m.seek(match whence & 0xffff {
+            0 => SeekFrom::Start(off.max(0) as u64),
+            1 => SeekFrom::Current(off),
+            2 => SeekFrom::End(off),
+            _ => return -1,
+        })
     };
-    m.pos = to.clamp(0, len) as usize;
-    m.pos as i64
+    r.map_or(-1, |p| p as i64)
 }
 
 impl Input {
     pub fn open(url: &str, format: Option<&str>, options: &[(String, String)], interrupt: Arc<Interrupt>) -> Result<Input> {
         init();
+        if format.is_none() && url.to_ascii_lowercase().ends_with(".cda") {
+            return match crate::cd::open(std::path::Path::new(url)) {
+                Ok(t) => Self::from_reader("track.wav", Box::new(t), interrupt),
+                Err(e) => {
+                    log::warn!("{url}: {e}");
+                    Err(Error(sys::AVERROR(libc::EIO)))
+                }
+            };
+        }
         unsafe {
             let mut ctx = sys::avformat_alloc_context();
             if ctx.is_null() {
@@ -519,24 +536,30 @@ impl Input {
             let mut d = Dict::from(options);
             // On failure avformat_open_input frees the context itself.
             check(sys::avformat_open_input(&mut ctx, c(url).as_ptr(), fmt as _, d.as_mut()))?;
-            Ok(Input { ctx, interrupt, mem: ptr::null_mut() })
+            Ok(Input { ctx, interrupt, own: ptr::null_mut() })
         }
     }
 
     /// Opens a file already held in memory. `name` helps to recognise the format.
     pub fn from_memory(name: &str, data: Vec<u8>) -> Result<Input> {
+        Self::from_reader(name, Box::new(std::io::Cursor::new(data)), Arc::default())
+    }
+
+    /// Opens what `from` gives as if it were a file with that name.
+    pub fn from_reader(name: &str, from: Box<dyn ReadSeek>, interrupt: Arc<Interrupt>) -> Result<Input> {
         init();
         unsafe {
             let mut ctx = sys::avformat_alloc_context();
             let buf = sys::av_malloc(16384) as *mut u8;
-            let m = Box::into_raw(Box::new(Mem { data, pos: 0 }));
-            let io = sys::avio_alloc_context(buf, 16384, 0, m as *mut c_void, Some(mem_read), None, Some(mem_seek));
+            let m = Box::into_raw(Box::new(from));
+            let io = sys::avio_alloc_context(buf, 16384, 0, m as *mut c_void, Some(own_read), None, Some(own_seek));
             if ctx.is_null() || io.is_null() {
                 return Err(no_mem());
             }
             (*ctx).pb = io;
+            (*ctx).interrupt_callback = sys::AVIOInterruptCB { callback: Some(interrupt_cb), opaque: Arc::as_ptr(&interrupt) as *mut c_void };
             let r = check(sys::avformat_open_input(&mut ctx, c(name).as_ptr(), ptr::null_mut(), ptr::null_mut()));
-            let me = Input { ctx, interrupt: Arc::default(), mem: io };
+            let me = Input { ctx, interrupt, own: io };
             r.map(|_| me)
         }
     }
@@ -657,10 +680,10 @@ impl Drop for Input {
     fn drop(&mut self) {
         unsafe {
             sys::avformat_close_input(&mut self.ctx);
-            if !self.mem.is_null() {
-                drop(Box::from_raw((*self.mem).opaque as *mut Mem));
-                sys::av_freep(&mut (*self.mem).buffer as *mut _ as *mut c_void);
-                sys::avio_context_free(&mut self.mem);
+            if !self.own.is_null() {
+                drop(Box::from_raw((*self.own).opaque as *mut Box<dyn ReadSeek>));
+                sys::av_freep(&mut (*self.own).buffer as *mut _ as *mut c_void);
+                sys::avio_context_free(&mut self.own);
             }
         }
     }

@@ -234,10 +234,11 @@ impl App {
             cat.insert(format!("Stream {}", s.index), o);
         }
         let chapters: Vec<usize> = (0..self.info.as_ref().map_or(0, |i| i.chapters.len())).collect();
+        let gaps = self.player.sink().map_or(0, |k| k.underruns.load(std::sync::atomic::Ordering::Relaxed));
         let stats = self.session().map(|s| {
             let n = |v: &std::sync::atomic::AtomicU64| v.load(std::sync::atomic::Ordering::Relaxed);
             let s = &s.stats;
-            json!({"displayedpictures": n(&s.shown), "lostpictures": n(&s.late), "decodedvideo": n(&s.decoded), "decodedaudio": n(&s.audio_blocks), "readbytes": n(&s.bytes), "inputbitrate": n(&s.bitrate) as f64 / 8e6, "demuxcorrupted": n(&s.decode_errors)})
+            json!({"displayedpictures": n(&s.shown), "lostpictures": n(&s.late), "decodedvideo": n(&s.decoded), "decodedaudio": n(&s.audio_blocks), "playedabuffers": n(&s.audio_blocks), "lostabuffers": gaps, "readbytes": n(&s.bytes), "inputbitrate": n(&s.bitrate) as f64 / 8e6, "demuxcorrupted": n(&s.decode_errors)})
         });
         json!({
             "apiversion": 3,

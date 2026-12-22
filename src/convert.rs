@@ -850,7 +850,12 @@ fn open_encoder(v: &Vid, name: &str, g: &Frame, global: bool) -> Result<Encoder,
         match name {
             "libx264" => o.extend([("crf", [27, 22, 18, 14][l].to_string()), ("preset", "medium".into())]),
             "libx265" => o.extend([("crf", [29, 25, 20, 16][l].to_string()), ("preset", "medium".into()), ("x265-params", "log-level=error".into())]),
-            "libkvazaar" => o.push(("kvazaar-params", format!("preset=fast,qp={},period={}", [32, 28, 23, 18][l], (fps * 4.0 / 16.0).round().max(1.0) as i32 * 16))),
+            "libkvazaar" => {
+                // Its code for AVX crashes on Windows: the compiler it is built with keeps values on the
+                // stack in places such instructions do not accept.
+                let plain = if cfg!(windows) { ",cpuid=0" } else { "" };
+                o.push(("kvazaar-params", format!("preset=fast,qp={},period={}{plain}", [32, 28, 23, 18][l], (fps * 4.0 / 16.0).round().max(1.0) as i32 * 16)))
+            }
             "libsvtav1" => o.extend([("crf", [42, 34, 27, 20][l].to_string()), ("preset", "7".into())]),
             "libaom-av1" => o.extend([("crf", [40, 32, 26, 20][l].to_string()), ("cpu-used", "6".into()), ("row-mt", "1".into())]),
             "libvpx-vp9" => o.extend([("crf", [38, 32, 26, 20][l].to_string()), ("row-mt", "1".into()), ("cpu-used", "3".into()), ("deadline", "good".into())]),

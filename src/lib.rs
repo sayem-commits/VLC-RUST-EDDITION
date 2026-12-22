@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod cd;
 pub mod convert;
 pub mod engine;
 pub mod ff;

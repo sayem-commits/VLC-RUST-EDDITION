@@ -378,6 +378,41 @@ fn adjust(f: &VideoFx) -> (Mat, [f32; 3]) {
     (m, warm.map(|w| (0.5 - 0.5 * f.contrast) * w + f.brightness))
 }
 
+/// Notices that pictures take longer to draw than there is time for each.
+#[derive(Default)]
+pub struct Strain {
+    fence: Option<Fence>,
+    /// Near 20 if none of the last pictures was ready in time.
+    late: f32,
+}
+
+/// Goes off when everything before it has been drawn.
+struct Fence(glow::Fence);
+// A name that only the thread with the context makes use of.
+unsafe impl Send for Fence {}
+
+impl Strain {
+    /// Call it after every new picture. True once most of them were not finished before the next.
+    pub fn too_much(&mut self, gl: &glow::Context) -> bool {
+        let v = gl.version();
+        if !(if v.is_embedded { v.major >= 3 } else { (v.major, v.minor) >= (3, 2) || gl.supported_extensions().contains("GL_ARB_sync") }) {
+            return false;
+        }
+        if let Some(Fence(f)) = self.fence.take() {
+            let r = unsafe { gl.client_wait_sync(f, 0, 0) };
+            unsafe { gl.delete_sync(f) };
+            let done = matches!(r, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED);
+            self.late = self.late * 0.95 + if done { 0.0 } else { 1.0 };
+            if self.late > 12.0 {
+                self.late = 0.0;
+                return true;
+            }
+        }
+        self.fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.ok().map(Fence);
+        false
+    }
+}
+
 impl Renderer {
     pub fn new(gl: Arc<glow::Context>) -> Result<Renderer, String> {
         let v = gl.version().clone();
@@ -659,7 +694,7 @@ impl Renderer {
         s += "uniform sampler2D p0, p1, p2, p3;\nuniform vec4 turn, grid, chroma;\nuniform vec2 shift, full;\nuniform mat3 m, gamut, adjust;\nuniform vec3 b, adjust_by;\nuniform float gamma;\n";
         s += "vec4 source(vec2 s) {\n    vec2 y = s / full, c = (s + chroma.zw) * chroma.xy;\n";
         // Fine colour detail is only worth the effort while pictures are small.
-        let smooth = q.scaler != Scaler::Bilinear && m.w as i64 * m.h as i64 <= 1920 * 1200;
+        let smooth = !q.fast && q.scaler != Scaler::Bilinear && m.w as i64 * m.h as i64 <= 1920 * 1200;
         for i in 0..p.count {
             let pl = p.planes[i];
             let sub = pl.sx > 0 || pl.sy > 0;
@@ -914,7 +949,7 @@ impl Renderer {
         let step = [(c[2] - c[0]) / (x1 - x0) as f64, (c[3] - c[1]) / (y1 - y0) as f64];
         let from = [c[0] + (vx0 - x0) as f64 * step[0], c[1] + (vy0 - y0) as f64 * step[1]];
         let whole = step.iter().all(|s| (s - 1.0).abs() < 1e-9) && from.iter().all(|f| (f - f.round()).abs() < 1e-6);
-        let quick = q.scaler == Scaler::Bilinear && step.iter().all(|s| *s <= 2.001);
+        let quick = q.fast || q.scaler == Scaler::Bilinear && step.iter().all(|s| *s <= 2.001);
         let blur = q.fx.blur > 0.0;
         if (whole || quick) && !blur {
             // One pass is enough.

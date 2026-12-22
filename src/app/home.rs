@@ -391,6 +391,7 @@ impl App {
             let what = match d.kind {
                 DriveKind::Dvd => "DVD",
                 DriveKind::BluRay => "Blu-ray",
+                DriveKind::AudioCd => "Audio CD",
                 DriveKind::Disc => "Play everything on this disc",
                 DriveKind::Stick => "Play everything on this stick",
                 _ => "Play everything on this drive",
@@ -402,9 +403,6 @@ impl App {
         }
         if !any {
             ui.label(text("No drive or stick is plugged in. Disc images (ISO) and disc folders open like files.", 12.5, 430.0).color(p.faint));
-        }
-        if crate::ff::has_input_format("libcdio") && line(ui, icons::VINYL_RECORD, "Audio CD", "The disc in the first drive") {
-            go = Some(if cfg!(windows) { "cdda://D:" } else { "cdda:///dev/cdrom" }.into());
         }
         section(ui, "Cameras and microphones", |_| {});
         if caps.is_empty() {

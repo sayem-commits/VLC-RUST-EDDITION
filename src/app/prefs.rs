@@ -301,7 +301,7 @@ impl App {
             r.toggle(ui, "Skip the deblocking filter", "Lighter work for very slow computers, at the cost of quality", &mut s.skip_loop_filter);
         });
         Self::group(ui, r, "Picture", |ui, r| {
-            r.choice(ui, "Scaling", "How the picture is fitted to the window", &mut s.scaler, Scaler::ALL, Scaler::label);
+            r.choice(ui, "Scaling", "How the picture is fitted to the window. A graphics card that cannot keep up gets the fastest by itself", &mut s.scaler, Scaler::ALL, Scaler::label);
             r.toggle(ui, "Smooth out colour bands", "In skies and other gentle gradients", &mut s.deband);
             r.toggle(ui, "In step with the display", "Prevents tearing; takes effect after a restart", &mut s.vsync);
             r.choice(ui, "Deinterlace", "For old television and DVD material", &mut s.deinterlace, Deinterlace::ALL, Deinterlace::label);

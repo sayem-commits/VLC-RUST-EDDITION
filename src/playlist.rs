@@ -304,7 +304,9 @@ pub fn scan_folder(dir: &Path, depth: usize) -> Vec<PathBuf> {
 pub fn collect(inputs: &[String]) -> Vec<Entry> {
     let mut out = vec![];
     for u in inputs {
-        let Some(p) = path_from_url(u) else {
+        // An audio CD is a drive with a file for each track.
+        let disc = u.strip_prefix("cdda://").map(|d| PathBuf::from(format!(r"{}\", d.trim_matches(['/', '\\']))));
+        let Some(p) = disc.or_else(|| path_from_url(u)) else {
             out.push(Entry::new(u.clone()));
             continue;
         };

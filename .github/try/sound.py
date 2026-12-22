@@ -1,161 +1,133 @@
-# Temporary: plays signals with the installed program through a virtual cable, records the other end of
-# it and looks for anything that was lost, added or changed.
-import json, os, subprocess, sys, threading, time
+# Temporary: plays signals with the installed program through "Scream", a sound card made of software
+# that sends the bytes it is given over the network, and compares them with the file.
+import json, os, socket, subprocess, sys, threading, time
 import numpy as np
 from scipy.signal import firwin, fftconvolve, resample_poly
 
 SECS = 8.0
 
-def signal(rate, bits):
-    """Noise up to 16 kHz, different on both sides, that never repeats: every fault shows."""
-    g = np.random.default_rng(rate + bits)
-    x = g.uniform(-1, 1, (int(rate * SECS), 2))
+def signal(rate, bits, ch=2):
+    """Noise up to 16 kHz, different in each channel, that never repeats: every fault shows."""
+    g = np.random.default_rng(rate + bits + ch)
+    x = g.uniform(-1, 1, (int(rate * SECS), ch))
     if rate > 34000:
         h = firwin(1023, 16000, fs=rate, window=('kaiser', 12))
-        x = np.stack([fftconvolve(x[:, c], h, 'same') for c in (0, 1)], 1)
+        x = np.stack([fftconvolve(x[:, c], h, 'same') for c in range(ch)], 1)
     x *= 0.4 / np.abs(x).max()
     ramp = np.minimum(1, np.minimum(np.arange(len(x)), np.arange(len(x))[::-1]) / (rate * 0.02))
     full = 1 << (bits - 1)
-    return np.round(x * ramp[:, None] * full) / full
+    return np.round(x * ramp[:, None] * full).astype(np.int64)
 
 def write_wav(path, x, rate, bits):
-    n = bits // 8
-    v = np.round(x * (1 << (bits - 1))).astype('<i4').reshape(-1)
-    raw = v.view(np.uint8).reshape(-1, 4)[:, :n].tobytes()
-    ch = x.shape[1]
+    n, ch = bits // 8, x.shape[1]
+    raw = x.astype('<i4').reshape(-1).view(np.uint8).reshape(-1, 4)[:, :n].tobytes()
+    guid = bytes.fromhex('0100000000001000800000aa00389b71')
+    fmt = (0xFFFE).to_bytes(2, 'little') + ch.to_bytes(2, 'little') + rate.to_bytes(4, 'little') + (rate * ch * n).to_bytes(4, 'little') + (ch * n).to_bytes(2, 'little') + bits.to_bytes(2, 'little')
+    fmt += (22).to_bytes(2, 'little') + bits.to_bytes(2, 'little') + {1: 4, 2: 3, 6: 0x3F, 8: 0x63F}[ch].to_bytes(4, 'little') + guid
     with open(path, 'wb') as f:
-        f.write(b'RIFF' + (36 + len(raw)).to_bytes(4, 'little') + b'WAVEfmt ' + (16).to_bytes(4, 'little') + (1).to_bytes(2, 'little') + ch.to_bytes(2, 'little') + rate.to_bytes(4, 'little')
-                + (rate * ch * n).to_bytes(4, 'little') + (ch * n).to_bytes(2, 'little') + bits.to_bytes(2, 'little') + b'data' + len(raw).to_bytes(4, 'little') + raw)
+        f.write(b'RIFF' + (4 + 8 + len(fmt) + 8 + len(raw)).to_bytes(4, 'little') + b'WAVEfmt ' + len(fmt).to_bytes(4, 'little') + fmt + b'data' + len(raw).to_bytes(4, 'little') + raw)
 
-def compare(src, rec, rs, rr, bits):
-    """What became of `src` in `rec`, in a few words."""
-    exact = rs == rr
-    if not exact:
-        g = np.gcd(rs, rr)
-        src = resample_poly(src, rr // g, rs // g, window=('kaiser', 14.0))
-    if np.abs(rec).max() < 1e-4:
-        return 'SILENT'
-    size = 1 << int(np.ceil(np.log2(len(src) + len(rec))))
-    c = np.fft.irfft(np.fft.rfft(rec[:, 0], size) * np.conj(np.fft.rfft(src[:, 0], size)))
-    d = int(np.argmax(np.abs(c)))
-    d = d - size if d > size // 2 else d
-    if not exact:
-        # Two conversions may differ by a part of a sample, which is no fault.
-        lo = max(0, d)
-        n = min(len(src) - (lo - d), len(rec) - lo)
-        A, B = np.fft.rfft(src[lo - d:lo - d + n, 0]), np.fft.rfft(rec[lo:lo + n, 0])
-        f = np.arange(len(A)) / n
-        use = (f * rr > 200) & (f * rr < 0.6 * min(rs, 32000) / 2)
-        part = 0.0
-        for _ in range(4):
-            X = (B * np.conj(A * np.exp(-2j * np.pi * f * part)))[use]
-            part -= float(np.sum(np.angle(X) * np.abs(X) * f[use]) / np.sum(np.abs(X) * f[use] ** 2)) / (2 * np.pi)
-        g = np.arange(len(src) // 2 + 1) / len(src)
-        src = np.stack([np.fft.irfft(np.fft.rfft(src[:, k]) * np.exp(-2j * np.pi * g * part), len(src)) for k in (0, 1)], 1)
-    # Piece by piece: how far it is shifted, and what remains when it is taken away.
-    w, reach = rr // 50, 400
-    shifts, rest, level = [], [], []
+class Listener:
+    def __init__(self, port=4010):
+        s = self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 << 20)
+        s.bind(('', port))
+        for ip in {'127.0.0.1', *(a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))}:
+            try: s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton('239.255.77.77') + socket.inet_aton(ip))
+            except OSError as e: print('  ', ip, e)
+        s.settimeout(0.2)
+        self.got, self.stop = [], False
+        self.t = threading.Thread(target=self.run); self.t.start()
+    def run(self):
+        while not self.stop:
+            try: self.got.append(self.s.recv(4096))
+            except socket.timeout: pass
+    def close(self):
+        self.stop = True; self.t.join(); self.s.close()
+        out = []
+        for p in self.got:
+            if len(p) < 6: continue
+            if not out or out[-1][0] != p[:5]: out.append((p[:5], []))
+            out[-1][1].append(p[5:])
+        return [((44100 if h[0] & 0x80 else 48000) * (h[0] & 0x7F), h[1], h[2], h[3] | h[4] << 8, b''.join(d)) for h, d in out]
+
+def whole(data, bits, ch):
+    n = bits // 8
+    b = np.frombuffer(data[:len(data) // (n * ch) * n * ch], np.uint8).reshape(-1, n)
+    v = np.zeros((len(b), 4), np.uint8); v[:, 4 - n:] = b
+    return (v.reshape(-1).view('<i4').astype(np.int64) >> (32 - bits)).reshape(-1, ch)
+
+def follow(src, rec, rate, exact):
+    """Goes through the source in pieces of 20 ms, and finds each of them in the recording."""
+    w, size = rate // 50, 1 << int(np.ceil(np.log2(len(rec) + rate)))
+    R = np.fft.rfft(rec[:, 0], size)
+    at, rest, level = [], [], []
     for a in range(0, len(src) - w, w):
-        s = src[a:a + w, 0]
-        lo, hi = a + d - reach, a + d + reach + w
-        if lo < 0 or hi > len(rec):
-            continue
-        r = rec[lo:hi, 0]
-        k = np.correlate(r, s, 'valid')
-        i = int(np.argmax(k))
-        e = float(np.dot(s, s))
-        if e < 1e-9:
-            continue
-        seg = rec[lo + i:lo + i + w]
-        full = src[a:a + w]
-        gain = float((seg * full).sum() / (full * full).sum())
-        shifts.append(i - reach)
-        level.append(gain)
-        rest.append(float(np.sqrt(((seg - gain * full) ** 2).mean() / (full ** 2).mean())))
-    if not shifts:
-        return 'NOT FOUND'
-    shifts, rest, level = np.array(shifts), np.array(rest), np.array(level)
-    usual = np.median(rest)
-    jumps = [(round(i * w / rr, 2), int(b - a)) for i, (a, b) in enumerate(zip(shifts, shifts[1:])) if a != b]
-    bad = [round(i * w / rr, 2) for i, r in enumerate(rest) if r > max(usual * 8, 1e-3)]
-    out = f'{len(shifts)} pieces, difference {20 * np.log10(max(usual, 1e-9)):.1f} dB (worst {20 * np.log10(max(rest.max(), 1e-9)):.1f}), level {20 * np.log10(max(np.median(level), 1e-9)):+.3f} dB, shifts {jumps[:12] or "none"}, disturbed {bad[:12] or "none"}'
-    if exact:
-        lo = max(0, d)
-        n = min(len(src) - (lo - d), len(rec) - lo)
-        a, b = src[lo - d:lo - d + n], rec[lo:lo + n]
-        full = 1 << (bits - 1)
-        same = np.round(b * full) == np.round(a * full)
-        out += f', same to the last of {bits} bits: {same.mean() * 100:.3f} %'
-    return out
+        s = src[a:a + w]
+        k = np.fft.irfft(R * np.conj(np.fft.rfft(s[:, 0], size)), size)[:len(rec) - w]
+        i = int(np.argmax(k)); seg = rec[i:i + w]
+        g = float((seg * s).sum() / max((s * s).sum(), 1e-30))
+        at.append(i - a); level.append(g)
+        rest.append(0.0 if exact and np.array_equal(seg, s) else float(np.sqrt(((seg - g * s) ** 2).mean() / max((s ** 2).mean(), 1e-30))))
+    return np.array(at), np.array(rest), np.array(level), w / rate
+
+def db(x): return 20 * np.log10(max(abs(x), 1e-9))
+
+def compare(x, rate, bits, parts):
+    for r, b, ch, mask, data in parts:
+        y = whole(data, b, ch)
+        head = f'   {r} Hz, {b} bit, {ch} channels ({mask:#x}), {len(y) / r:.2f} s'
+        if not len(y) or not np.abs(y).max(): print(head + ': silence'); continue
+        if ch != x.shape[1]: print(head + ': another number of channels'); continue
+        if r == rate and b >= bits:
+            z = y >> (b - bits) if not (y & ((1 << (b - bits)) - 1)).any() else None
+            if z is not None:
+                at, rest, level, step = follow(x.astype(float), z.astype(float), rate, True)
+                same = rest == 0
+                print(head + f': {same.mean() * 100:.2f} % of {len(rest)} pieces are the very same bits; others at {[round(i * step, 2) for i in np.flatnonzero(~same)][:12]} s; moved {sorted({int(v - at[len(at) // 2]) for v in at})[:12]}')
+                continue
+        s = x / (1 << (bits - 1)); q = y / (1 << (b - 1))
+        if r != rate:
+            g = np.gcd(r, rate); s = resample_poly(s, r // g, rate // g, window=('kaiser', 14.0))
+            # Two conversions may differ by a part of a sample, which is no fault.
+            n = min(1 << 17, len(s)); m = len(s) // 2 - n // 2
+            size = 1 << int(np.ceil(np.log2(len(q) + n)))
+            d = int(np.argmax(np.fft.irfft(np.fft.rfft(q[:, 0], size) * np.conj(np.fft.rfft(s[m:m + n, 0], size)), size)[:len(q)]))
+            win = np.hanning(n); A, B = np.fft.rfft(s[m:m + n, 0] * win), np.fft.rfft(np.resize(q[d:d + n, 0], n) * win)
+            f = np.arange(len(A)) / n; use = (f * r > 200) & (f * r < 0.3 * min(r, rate)); part = 0.0
+            for _ in range(4):
+                X = (B * np.conj(A * np.exp(-2j * np.pi * f * part)))[use]
+                part -= float(np.sum(np.angle(X) * np.abs(X) * f[use]) / np.sum(np.abs(X) * f[use] ** 2)) / (2 * np.pi)
+            g = np.arange(len(s) // 2 + 1) / len(s)
+            s = np.stack([np.fft.irfft(np.fft.rfft(s[:, k]) * np.exp(-2j * np.pi * g * part), len(s)) for k in range(ch)], 1)
+        at, rest, level, step = follow(s, q, r, False)
+        usual = np.median(rest[2:-2])
+        bad = [round(i * step, 2) for i in np.flatnonzero(rest > max(usual * 6, 1e-3))]
+        print(head + f': difference {db(usual):.1f} dB (worst {db(rest[2:-2].max()):.1f}), level {db(np.median(level)):+.4f} dB, disturbed at {bad[:12]}, moved {sorted({int(v - at[len(at) // 2]) for v in at})[:12]}')
 
 def main(out, exe):
-    import sounddevice as sd
-    home = os.environ['VLC_RUST_HOME']
-    print(sd.query_hostapis())
-    api = next(i for i, a in enumerate(sd.query_hostapis()) if 'WASAPI' in a['name'])
-    for i, d in enumerate(sd.query_devices()):
-        if d['hostapi'] == api:
-            print(i, d['name'], d['max_input_channels'], d['max_output_channels'], d['default_samplerate'])
-    mic = next((i for i, d in enumerate(sd.query_devices()) if d['hostapi'] == api and d['max_input_channels'] > 0 and 'CABLE' in d['name']), None)
-    if mic is None:
-        print('no cable')
-        return
-    usual = int(sd.query_devices(mic)['default_samplerate'])
-
-    def one(name, rate, bits, settings, load=0, extra=()):
-        src = signal(rate, bits)
-        wav = os.path.join(os.environ['RUNNER_TEMP'], f'{name}.wav')
-        write_wav(wav, src, rate, bits)
-        with open(os.path.join(home, 'settings.json'), 'w') as f:
-            json.dump({'autoplay_folder': False, 'resume': 'Never', **settings}, f)
-        rr, rec, how = usual, None, 'shared'
-        for r, own in ([(rate, True)] if settings.get('audio_exclusive') else []) + [(usual, False)]:
-            try:
-                sd.check_input_settings(device=mic, channels=2, dtype='int32' if own else 'float32', samplerate=r, extra_settings=sd.WasapiSettings(exclusive=own))
-                rec = sd.InputStream(device=mic, channels=2, dtype='int32' if own else 'float32', samplerate=r, latency=0.2, extra_settings=sd.WasapiSettings(exclusive=own))
-                rr, how = r, 'exclusive' if own else 'shared'
-                break
-            except Exception as e:
-                print(f'  recording at {r}, exclusive {own}: {e}')
-        got, lost, stop = [], [0], threading.Event()
-        def listen():
-            with rec:
-                while not stop.is_set():
-                    b, over = rec.read(rr // 20)
-                    got.append(b.copy())
-                    lost[0] += bool(over)
-        t = threading.Thread(target=listen); t.start()
-        time.sleep(0.5)
-        burn = [subprocess.Popen([sys.executable, '-c', 'while True: pass']) for _ in range(load)]
+    home, tmp = os.environ['VLC_RUST_HOME'], os.environ['RUNNER_TEMP']
+    def one(name, rate, bits, settings, ch=2, load=0):
+        x = signal(rate, bits, ch); wav = os.path.join(tmp, f'{name}.wav'); write_wav(wav, x, rate, bits)
+        json.dump({'autoplay_folder': False, 'resume': 'Never', **settings}, open(os.path.join(home, 'settings.json'), 'w'))
+        ear = Listener(); burn = [subprocess.Popen([sys.executable, '-c', 'while True: pass']) for _ in range(load)]
         log = os.path.join(out, f'snd-{name}.txt')
         with open(log, 'w') as f:
-            p = subprocess.Popen([exe, '-v', '--new-window', '--play-and-exit', *extra, wav], stderr=f, stdout=f)
-            try:
-                p.wait(SECS + 12)
-            except subprocess.TimeoutExpired:
-                print('  did not end'); p.kill()
-        time.sleep(0.5)
+            p = subprocess.Popen([exe, '-v', '--new-window', '--play-and-exit', wav], stderr=f, stdout=f)
+            try: p.wait(SECS + 15)
+            except subprocess.TimeoutExpired: print('  did not end'); p.kill()
+        time.sleep(0.4)
         for b in burn: b.kill()
-        stop.set(); t.join(10)
-        x = np.concatenate(got)
-        x = x / 2147483648.0 if x.dtype == np.int32 else x.astype(float)
-        print(f'[{name}] {rate} Hz {bits} bit, recorded {how} at {rr} Hz, {lost[0]} gaps in the recording')
-        print('   ' + compare(src, x, rate, rr, bits))
+        print(f'[{name}] {rate} Hz, {bits} bit, {ch} channels'); compare(x, rate, bits, ear.close())
         for l in open(log, errors='replace'):
-            if 'audio' in l or 'sound' in l:
-                print('   ' + l.strip())
+            if 'audio' in l or 'sound' in l: print('     ' + l.strip()[:200])
+        sys.stdout.flush()
+    own = {'audio_exclusive': True}; n = (os.cpu_count() or 4) * 3
+    one('shared-48', 48000, 24, {}); one('shared-44', 44100, 16, {}); one('shared-96', 96000, 24, {})
+    one('own-44', 44100, 16, own); one('own-48', 48000, 24, own); one('own-96', 96000, 24, own); one('own-192', 192000, 24, own); one('own-22', 22050, 16, own)
+    one('own-51', 48000, 24, own, 6); one('shared-51', 48000, 24, {}, 6)
+    one('busy-shared', 48000, 24, {}, 2, n); one('busy-own', 48000, 24, own, 2, n)
 
-    one('shared-48', 48000, 24, {})
-    one('shared-44', 44100, 16, {})
-    one('shared-96', 96000, 24, {})
-    one('own-48', 48000, 24, {'audio_exclusive': True})
-    one('own-44', 44100, 16, {'audio_exclusive': True})
-    one('own-96', 96000, 24, {'audio_exclusive': True})
-    one('own-22', 22050, 16, {'audio_exclusive': True})
-    n = (os.cpu_count() or 4) * 3
-    one('busy-shared', 48000, 24, {}, n)
-    one('busy-own', 48000, 24, {'audio_exclusive': True}, n)
-
-if __name__ == '__main__':
-    if len(sys.argv) > 2:
-        main(sys.argv[1], sys.argv[2])
+if __name__ == '__main__' and len(sys.argv) > 2:
+    main(sys.argv[1], sys.argv[2])

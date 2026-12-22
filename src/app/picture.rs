@@ -3,9 +3,10 @@
 use super::{ASPECTS, App, CROPS};
 use crate::engine::Kind;
 use crate::ff::Frame;
+use crate::settings::Scaler;
 use crate::subtitle::overlay::{Request, wanted};
 use crate::subtitle::render::{Image, View as SubView};
-use crate::video::gl::Renderer;
+use crate::video::gl::{Renderer, Strain};
 use crate::video::{Placement, Quality, display_size};
 use eframe::{egui_glow, glow};
 use egui::*;
@@ -27,6 +28,14 @@ pub struct Screen {
     pub sar: (i32, i32),
     shown: bool,
     pub driver: String,
+    strain: Strain,
+    /// The kind of scaling that has turned out to be too much for this graphics card.
+    beyond: Option<Scaler>,
+}
+
+/// These draw with the processor.
+fn without_card(driver: &str) -> bool {
+    ["Basic Render", "llvmpipe", "softpipe", "SwiftShader", "GDI Generic"].iter().any(|n| driver.contains(n))
 }
 
 struct Job {
@@ -40,7 +49,7 @@ struct Job {
 
 impl Screen {
     pub fn new(gl: Arc<glow::Context>) -> Screen {
-        Screen { gl, renderer: None, failed: false, pending: None, shot: None, stored: (0, 0), sar: (1, 1), shown: false, driver: String::new() }
+        Screen { gl, renderer: None, failed: false, pending: None, shot: None, stored: (0, 0), sar: (1, 1), shown: false, driver: String::new(), strain: Strain::default(), beyond: None }
     }
     pub fn forget(&mut self) {
         self.pending = None;
@@ -52,6 +61,10 @@ impl Screen {
     }
     pub fn has_picture(&self) -> bool {
         self.shown
+    }
+    /// True if pictures are scaled in a simpler way than was asked for.
+    pub fn eased(&self, wanted: Scaler) -> bool {
+        self.beyond == Some(wanted) && wanted != Scaler::Bilinear
     }
     pub fn take(&mut self, f: Frame) {
         let r = f.raw();
@@ -71,6 +84,7 @@ impl Screen {
                 Ok(r) => {
                     self.driver = r.driver();
                     log::info!("drawing with {}", self.driver);
+                    self.beyond = without_card(&self.driver).then_some(j.quality.scaler);
                     self.renderer = Some(r);
                 }
                 Err(e) => {
@@ -79,13 +93,20 @@ impl Screen {
                 }
             }
         }
+        let scaler = j.quality.scaler;
+        let eased = self.eased(scaler);
         let Some(r) = &mut self.renderer else { return };
+        let new = self.pending.is_some();
         if let Some(f) = self.pending.take()
             && let Err(e) = r.upload(&f)
         {
             log::error!("cannot show a picture: {e}");
         }
-        r.draw(area, &j.place, &j.quality, j.time);
+        r.draw(area, &j.place, &Quality { fast: eased, ..j.quality.clone() }, j.time);
+        if new && !eased && scaler != Scaler::Bilinear && self.strain.too_much(&self.gl) {
+            log::info!("{scaler:?} scaling is too much for this graphics card");
+            self.beyond = Some(scaler);
+        }
         if let Some(s) = self.shot.take() {
             // As large as the source, in the shape it is shown in.
             let (sw, sh) = r.size().unwrap_or((1, 1));

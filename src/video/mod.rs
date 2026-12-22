@@ -30,6 +30,8 @@ impl Default for Placement {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Quality {
     pub scaler: Scaler,
+    /// Draw in one pass if at all possible, even if fine detail then flickers.
+    pub fast: bool,
     pub tone_map: ToneMap,
     pub sdr_white: f32,
     pub deband: bool,
@@ -38,7 +40,7 @@ pub struct Quality {
 
 impl From<&Settings> for Quality {
     fn from(s: &Settings) -> Self {
-        Quality { scaler: s.scaler, tone_map: s.tone_map, sdr_white: s.sdr_white, deband: s.deband, fx: s.video_fx.clone() }
+        Quality { scaler: s.scaler, fast: false, tone_map: s.tone_map, sdr_white: s.sdr_white, deband: s.deband, fx: s.video_fx.clone() }
     }
 }
 

@@ -650,7 +650,8 @@ impl App {
                     self.reset_media();
                     self.on_opened();
                 }
-                Event::Notice(s) => self.toast(s),
+                // Whatever playback has to say is about something that went wrong.
+                Event::Notice(s) => self.complain(s),
             }
         }
     }

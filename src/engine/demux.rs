@@ -75,16 +75,10 @@ pub fn resolve(src: &Source) -> Result<Source, String> {
         return Ok(out);
     }
     let (scheme, rest) = src.url.split_once("://").map_or(("", src.url.as_str()), |(a, b)| (a, b));
-    let path = PathBuf::from(if matches!(scheme, "dvd" | "bluray" | "cdda") { rest } else { &src.url });
+    let path = PathBuf::from(if matches!(scheme, "dvd" | "bluray") { rest } else { &src.url });
     let vts = if path.join("VIDEO_TS").is_dir() { path.join("VIDEO_TS") } else { path.clone() };
     let is_iso = crate::playlist::ext_of(&path) == "iso";
-    if scheme == "cdda" {
-        if !ff::has_input_format("libcdio") {
-            return Err("this FFmpeg build cannot read audio CDs".into());
-        }
-        out.format = Some("libcdio".into());
-        out.url = path.to_string_lossy().into_owned();
-    } else if scheme == "bluray" || path.join("BDMV").is_dir() {
+    if scheme == "bluray" || path.join("BDMV").is_dir() {
         if ff::has_protocol("bluray") {
             out.url = format!("bluray:{}", path.display());
         } else {

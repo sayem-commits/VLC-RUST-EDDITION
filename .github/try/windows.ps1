@@ -70,9 +70,9 @@ Get-State; [W]::Tap(0xB3); Start-Sleep 1; Get-State; Shot '11-media'; [W]::Tap(0
 $n = Start-Process notepad -PassThru; Start-Sleep 3; [void][W]::SetForegroundWindow([W]::Main($n.Id)); Start-Sleep 1
 [W]::Tap(0xB3); Start-Sleep 1; Get-State; [W]::Tap(0xB3); Start-Sleep 1; Get-State
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\media.ps1"; Get-State
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\media.ps1" 2>&1 | Out-Host; Get-State
 "=== taskbar"
-[void][W]::SetCursorPos(1022, 876); Start-Sleep 2; Shot '12-taskbar'
+[void][W]::SetCursorPos(1010, 860); 1..12 | % { [W]::mouse_event(1, 1, 1, 0, 0); Start-Sleep -Milliseconds 60 }; Start-Sleep 2; Shot '12-taskbar'
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [void][W]::SetCursorPos(800, 300); Start-Sleep 1
 "=== mini player, dialog"
 Key '^+m'; Start-Sleep 1; Rect; Shot '06-mini'; Key '^+m'; Start-Sleep 1; Rect
@@ -84,14 +84,21 @@ Rect; Click ($r.Rt - 21) ($r.T + 20); [void]$p.WaitForExit(6000); "closed $($p.H
 Get-ChildItem $env:VLC_RUST_HOME | % { $_.Name }; Get-Content -Raw "$env:VLC_RUST_HOME\history.json"
 "=== log"; Get-Content "$Out\app.txt" | Select-String -NotMatch 'DEBUG ffmpeg' | Select-Object -Last 80
 "=== sound: starts without a device, then one appears"
-foreach ($r in 'HKCU:', 'HKLM:') { foreach ($k in '', '\NonPackaged') { $q = "$r\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone$k"; New-Item -Force $q | Out-Null; Set-ItemProperty $q Value Allow } }
 $p = Start-It @('-vv', "`"$clip`"") 'app5.txt'; Start-Sleep 4; Get-State; Shot '13-no-sound'
-git clone -q --depth 1 https://github.com/LABSN/sound-ci-helpers "$env:RUNNER_TEMP\cable" 2>&1 | Out-Host
-& "$env:RUNNER_TEMP\cable\windows\setup_sound.ps1" *>&1 | Out-Host
+# "Scream" is a sound card made of software. Its driver is signed here, with a certificate of our own.
+$sc = "$env:RUNNER_TEMP\scream"; curl.exe -fsSL --retry 5 -o "$sc.zip" https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip; Expand-Archive -Force "$sc.zip" $sc
+$cat = Get-ChildItem $sc -Recurse -Filter Scream.cat | ? FullName -match 'x64' | Select-Object -First 1; $inf = $cat.FullName -replace 'cat$', 'inf'
+$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Trial of a sound card' -CertStoreLocation Cert:\LocalMachine\My
+Export-Certificate -Cert $c -FilePath "$sc.cer" | Out-Null; foreach ($w in 'Root', 'TrustedPublisher') { Import-Certificate -FilePath "$sc.cer" -CertStoreLocation "Cert:\LocalMachine\$w" | Out-Null }
+$sign = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Select-Object -Last 1; "signing with $sign"
+& $sign.FullName sign /fd SHA256 /sm /s My /sha1 $c.Thumbprint $cat.FullName 2>&1 | Out-Host
+$o = 'HKLM:\SYSTEM\CurrentControlSet\Services\Scream\Options'; New-Item -Force $o | Out-Null; Set-ItemProperty $o UnicastIPv4 '127.0.0.1'; Set-ItemProperty $o UnicastPort 4010 -Type DWord
+New-NetFirewallRule -DisplayName scream -Direction Inbound -Protocol UDP -LocalPort 4010 -Action Allow | Out-Null
+& (Get-ChildItem $sc -Recurse -Filter devcon-x64.exe | Select-Object -First 1).FullName install $inf '*Scream' 2>&1 | Out-Host
 Start-Sleep 6; Get-State; Shot '14-sound'; $p.Kill(); Start-Sleep 1
 Get-Content "$Out\app5.txt" | Select-String 'audio|sound'
 Get-CimInstance Win32_SoundDevice | Format-Table Name, Status | Out-String
-python -m pip install -q numpy scipy sounddevice 2>&1 | Out-Host
+python -m pip install -q numpy scipy 2>&1 | Out-Host
 $env:PYTHONIOENCODING = 'utf-8'; python "$PSScriptRoot\sound.py" $Out $exe 2>&1 | Out-Host
 "=== OpenGL of the driver"
 curl.exe -fsSL --retry 5 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z

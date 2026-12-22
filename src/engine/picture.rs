@@ -2,7 +2,7 @@
 
 use super::pixfmt;
 use super::queue::{Flush, Item, Opened, VideoFrame};
-use super::session::{Order, Session};
+use super::session::{Order, Session, State};
 use crate::ff::{self, Frame, SWS_ACCURATE_RND, SWS_BICUBIC, Scaler, VideoFilter, sys};
 use crate::settings::{Deinterlace, DeinterlaceMode, Settings};
 use std::sync::Arc;
@@ -24,6 +24,9 @@ struct Picture {
     scaler: Scaler,
     skip: sys::AVDiscard,
     hw_errors: u32,
+    /// Failures so far, and whether the user knows that there will be no picture.
+    errors: u32,
+    told: bool,
     last_shown: Instant,
     interlaced_seen: u32,
 }
@@ -41,6 +44,8 @@ pub fn run(s: Arc<Session>) {
         scaler: Scaler::default(),
         skip: sys::AVDiscard::AVDISCARD_DEFAULT,
         hw_errors: 0,
+        errors: 0,
+        told: false,
         last_shown: Instant::now(),
         interlaced_seen: 0,
         s,
@@ -103,6 +108,7 @@ pub fn run(s: Arc<Session>) {
                 {
                     me.deliver(f, p, d);
                 }
+                me.check_blank(1);
                 if !me.stale() {
                     if !me.landed {
                         me.s.set_start(me.flush.serial, me.flush.target);
@@ -158,8 +164,27 @@ impl Picture {
         self.set_skip(d);
     }
 
+    /// Says so if not one picture could be decoded after `errors` failures.
+    fn check_blank(&mut self, errors: u32) {
+        if self.told || self.errors < errors || self.s.stats.decoded.load(Relaxed) > 0 || self.s.stopped() {
+            return;
+        }
+        self.told = true;
+        let codec = self.s.selection().video.and_then(|v| self.s.info()?.stream(v).map(|x| super::info::codec_label(&x.codec))).unwrap_or_default();
+        let e = format!("its {codec} pictures cannot be decoded by this version of FFmpeg");
+        if self.s.selection().audio.is_none() {
+            *self.s.state.lock() = State::Failed(e);
+            self.s.notify();
+        } else {
+            self.s.notice(format!("Only the sound can be played: {e}"));
+            self.s.clock.video_ready();
+        }
+    }
+
     fn error(&mut self) {
         self.s.stats.decode_errors.fetch_add(1, Relaxed);
+        self.errors += 1;
+        self.check_blank(60);
         if self.dec.as_ref().is_some_and(|d| d.dec.hw_name.is_some()) {
             self.hw_errors += 1;
             if self.hw_errors == 4 {

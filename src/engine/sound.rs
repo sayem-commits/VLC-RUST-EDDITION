@@ -82,8 +82,9 @@ pub fn run(s: Arc<Session>) {
                 }
                 if let (Some(w), true) = (&me.w, me.started) {
                     w.end();
-                } else if !me.started && !me.stale() {
-                    // No sound at all after this point: let the clock run on its own.
+                } else if !me.started && !me.stale() && me.dec.is_some() {
+                    // The track has no sound after this point: let the clock run on its own.
+                    // Without a track it does so already, and must be left alone.
                     me.begin_silent();
                 }
                 if !me.stale() {

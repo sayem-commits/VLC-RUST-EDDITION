@@ -23,11 +23,20 @@ pub struct Spec {
     pub first_sample: i64,
     /// Silence with a short tone at this second, instead of numbered samples.
     pub tone_at: Option<f64>,
+    pub float: bool,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, tone_at: None }
+        Spec { fps: (25, 1), secs: 6.0, video: Some("mpeg4"), audio: Some("pcm_s16le"), gop: 50, b_frames: 0, first_sample: 0, tone_at: None, float: false }
+    }
+}
+
+impl Spec {
+    /// For sound encoders that take planar floating point.
+    pub fn with_float(mut self) -> Spec {
+        self.float = true;
+        self
     }
 }
 
@@ -95,7 +104,7 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
     let mut a = s.audio.map(|c| {
         Encoder::open(c, &[], gh, |x| unsafe {
             x.sample_rate = RATE;
-            x.sample_fmt = sys::AVSampleFormat::AV_SAMPLE_FMT_S16;
+            x.sample_fmt = if s.float { sys::AVSampleFormat::AV_SAMPLE_FMT_FLTP } else { sys::AVSampleFormat::AV_SAMPLE_FMT_S16 };
             sys::av_channel_layout_default(&mut x.ch_layout, 2);
             x.time_base = sys::AVRational { num: 1, den: RATE };
         })
@@ -124,9 +133,11 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
             n += 1;
         } else if let (Some(e), true) = (&mut a, at < samples) {
             let k = block.min(samples - at);
-            let mut f = Frame::audio(sys::AVSampleFormat::AV_SAMPLE_FMT_S16, RATE, 2, k as i32).unwrap();
+            let fmt = if s.float { sys::AVSampleFormat::AV_SAMPLE_FMT_FLTP } else { sys::AVSampleFormat::AV_SAMPLE_FMT_S16 };
+            let mut f = Frame::audio(fmt, RATE, 2, k as i32).unwrap();
             f.raw_mut().pts = at;
-            let d = unsafe { std::slice::from_raw_parts_mut(f.raw_mut().data[0] as *mut i16, k as usize * 2) };
+            let mut whole = vec![0i16; k as usize * 2];
+            let d = &mut whole[..];
             for i in 0..k {
                 let v = match s.tone_at {
                     None => code(at + i + s.first_sample),
@@ -136,6 +147,15 @@ pub fn make(name: &str, s: &Spec) -> PathBuf {
                     }
                 };
                 d[i as usize * 2..][..2].copy_from_slice(&v);
+            }
+            unsafe {
+                if s.float {
+                    for (i, v) in whole.iter().enumerate() {
+                        *(f.raw_mut().data[i % 2] as *mut f32).add(i / 2) = *v as f32 / 32768.0;
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(whole.as_ptr(), f.raw_mut().data[0] as *mut i16, whole.len());
+                }
             }
             e.send(Some(&f)).unwrap();
             pump(e, ai.unwrap(), &mut m);

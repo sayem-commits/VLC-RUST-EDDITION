@@ -40,6 +40,7 @@ pub struct Player {
     cur: Option<Arc<Session>>,
     next: Option<(u64, Arc<Session>)>,
     announced: bool,
+    failed: bool,
     ended: bool,
     speed: f64,
     paused: bool,
@@ -60,6 +61,7 @@ impl Player {
             cur: None,
             next: None,
             announced: false,
+            failed: false,
             ended: false,
             speed: 1.0,
             paused: false,
@@ -73,8 +75,7 @@ impl Player {
 
     fn start(&self, src: Source, after: Option<Arc<Session>>) -> Arc<Session> {
         let s = Arc::new(Session::new(src, self.settings.clone(), self.route.clone(), self.waker.clone(), self.speed, self.paused, self.audio_delay, after));
-        let t = s.clone();
-        std::thread::Builder::new().name("demux".into()).spawn(move || demux::run(t)).expect("cannot start a thread");
+        demux::spawn("demux", &s, demux::run);
         s
     }
 
@@ -89,6 +90,7 @@ impl Player {
         self.loop_ab = (None, None);
         self.range = (0.0, end);
         self.announced = false;
+        self.failed = false;
         self.ended = false;
         self.paused = false;
         self.cur = Some(self.start(src, None));
@@ -310,7 +312,8 @@ impl Player {
         match c.state() {
             State::Opening => return ev,
             State::Failed(e) => {
-                if !std::mem::replace(&mut self.announced, true) {
+                // This can also turn out after it seemed to have opened.
+                if !std::mem::replace(&mut self.failed, true) {
                     ev.push(Event::Failed(e));
                 }
                 return ev;

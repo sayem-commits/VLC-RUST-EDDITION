@@ -206,7 +206,7 @@ impl MediaInfo {
         for p in pr.iter().map(|p| unsafe { &**p }) {
             let meta = ff::dict_items(p.metadata);
             let name = meta.iter().find(|(k, _)| k == "service_name").map(|x| x.1.clone()).unwrap_or_else(|| format!("Program {}", p.id));
-            let streams = unsafe { std::slice::from_raw_parts(p.stream_index, p.nb_stream_indexes as usize) };
+            let streams = if p.stream_index.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(p.stream_index, p.nb_stream_indexes as usize) } };
             m.programs.push(Program { id: p.id, name, streams: streams.iter().map(|s| *s as usize).collect() });
         }
         m.is_image = is_image_format(&format) || (format == "image2" || format == "gif" && m.duration.unwrap_or(0.0) < 0.2);

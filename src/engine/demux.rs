@@ -239,9 +239,21 @@ fn describe(e: ff::Error, net: bool) -> String {
     }
 }
 
-fn spawn(name: &str, s: &Arc<Session>, f: fn(Arc<Session>)) {
+/// Runs a part of the player on a thread of its own. Should it ever trip over something it did
+/// not expect, the user hears about it, and the window goes on working.
+pub(super) fn spawn(name: &str, s: &Arc<Session>, f: fn(Arc<Session>)) {
     let s = s.clone();
-    std::thread::Builder::new().name(name.into()).spawn(move || f(s)).expect("cannot start a thread");
+    let what = name.to_string();
+    let run = move || {
+        let s2 = s.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(s2))).is_err() {
+            log::error!("the {what} thread failed");
+            *s.state.lock() = State::Failed(format!("something went wrong inside the player ({what})"));
+            s.stop();
+            s.notify();
+        }
+    };
+    std::thread::Builder::new().name(name.into()).spawn(run).expect("cannot start a thread");
 }
 
 fn pick_video(input: &Input, info: &MediaInfo) -> Option<usize> {
@@ -329,7 +341,7 @@ impl Demux {
         let set = self.s.settings.lock().clone();
         let st = self.input.stream(i);
         let info = self.info.stream(i);
-        let small = info.is_some_and(|x| x.width * x.height < 640 * 480);
+        let small = info.is_some_and(|x| (x.width as i64 * x.height as i64) < 640 * 480);
         let o = DecoderOptions {
             threads: set.decoder_threads,
             // Copying from the graphics card costs more than decoding a small picture.

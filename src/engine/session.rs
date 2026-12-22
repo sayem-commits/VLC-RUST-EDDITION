@@ -319,7 +319,12 @@ impl Session {
             return self.clock.now() >= self.settings.lock().image_seconds;
         }
         let audio = sel.audio.is_none() || (self.audio_done.load(Acquire) == self.epoch() && self.sink.lock().as_ref().is_none_or(|s| s.drained()));
+        let now = self.clock.now();
+        // Damage can move a picture hours away. Past the end there is no point in waiting for it.
+        let next = self.frames.first().unwrap_or_else(|| *self.last_frame_end.lock());
+        let lost = info.duration.is_some_and(|d| now > d + 0.5) && next > now + 5.0;
         let video = sel.video.is_none()
+            || lost
             || (self.video_done.load(Acquire) == self.serial() && self.frames.is_empty() && self.clock.now() + 0.002 >= *self.last_frame_end.lock());
         audio && video
     }

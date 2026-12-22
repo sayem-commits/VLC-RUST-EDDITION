@@ -158,6 +158,10 @@ impl FrameQueue {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// When the first of the waiting pictures should appear.
+    pub fn first(&self) -> Option<f64> {
+        self.q.lock().front().map(|f| f.pts)
+    }
     pub fn clear(&self) {
         self.q.lock().clear();
         self.cv.notify_all();

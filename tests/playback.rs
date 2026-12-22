@@ -194,3 +194,44 @@ fn a_discarded_successor_leaves_the_device_alone() {
         assert!(!r.ended() && !r.events.iter().any(|e| matches!(e, Event::Advanced(_))), "round {i} was skipped");
     }
 }
+
+/// The end of the file is read seconds before it is played. That must not disturb the clock of a
+/// video that has no sound.
+#[test]
+fn a_long_silent_video_runs_evenly_to_its_end() {
+    let f = make("silent-long.mkv", &Spec { audio: None, secs: 7.0, ..Default::default() });
+    let mut r = Rig::new("silent-long");
+    r.open(&f);
+    let mut last = 0.0;
+    let mut back = 0.0f64;
+    let begun = std::time::Instant::now();
+    assert!(r.run(12.0, |r| {
+        let t = r.p.position();
+        back = back.max(last - t);
+        last = t;
+        r.ended()
+    }));
+    let secs = begun.elapsed().as_secs_f64();
+    assert!(back < 0.001, "time went back by {back} s");
+    assert!((secs - 7.0).abs() < 0.3, "it took {secs} s");
+    assert_eq!(r.numbers(), (0..175).collect::<Vec<_>>());
+}
+
+#[test]
+fn pictures_that_cannot_be_decoded_are_reported() {
+    // A file that looks right, with rubbish for pictures.
+    let f = make("rubbish.mkv", &Spec { audio: None, secs: 2.0, video: Some("mpeg4"), ..Default::default() });
+    let mut d = std::fs::read(&f).unwrap();
+    let from = d.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap() + 64;
+    let n = d.len() - 400;
+    // Keeps the framing: only bytes that belong to coded pictures change.
+    for i in from..n {
+        if d[i] > 1 && d[i..i + 6].iter().all(|b| *b != 0xA3 && *b != 0x81) {
+            d[i] = 0x55;
+        }
+    }
+    std::fs::write(&f, d).unwrap();
+    let mut r = Rig::new("rubbish");
+    r.open(&f);
+    assert!(r.run(5.0, |r| r.ended() || r.events.iter().any(|e| matches!(e, Event::Failed(_)))), "it neither ends nor fails: {:?}", r.events);
+}
